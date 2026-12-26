@@ -2,6 +2,9 @@ use anyhow::{bail, Context, Result};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Timelike, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 
+/// Days in the daily forecast, today included.
+pub const FORECAST_DAYS: usize = 10;
+
 fn parse_naive_datetime(value: &str) -> Result<NaiveDateTime, chrono::ParseError> {
     // Open-Meteo returns minute precision (for example 2026-12-22T21:45),
     // while chrono's default NaiveDateTime deserializer expects seconds.
@@ -342,7 +345,7 @@ fn daily_from(response: &WeatherResponse) -> Vec<DailyForecast> {
                 uv_index_max: at(response.daily.uv_index_max.as_ref(), index),
             })
         })
-        .take(7)
+        .take(FORECAST_DAYS)
         .collect()
 }
 
@@ -684,7 +687,7 @@ fn fetch_forecast(
             "daily",
             "temperature_2m_max,temperature_2m_min,precipitation_probability_max,relative_humidity_2m_max,wind_speed_10m_max,sunrise,sunset,weather_code,uv_index_max",
         )
-        .append_pair("forecast_days", "7");
+        .append_pair("forecast_days", &FORECAST_DAYS.to_string());
 
     let weather: WeatherResponse = client
         .get(weather_url)
@@ -1010,6 +1013,57 @@ mod tests {
         assert!(daily[0].sunset.is_none());
         assert_eq!(daily[0].weather_code, Some(61));
         assert_eq!(daily[0].uv_index_max, Some(7.4));
+    }
+
+    #[test]
+    fn ten_days_are_kept_in_order() {
+        let day = |index: i64| {
+            (NaiveDate::from_ymd_opt(2026, 12, 26).unwrap() + chrono::Duration::days(index))
+                .to_string()
+        };
+        // One more than asked for, to see the limit.
+        let days = FORECAST_DAYS as i64 + 1;
+        let response: WeatherResponse = serde_json::from_value(serde_json::json!({
+            "timezone": "Asia/Bangkok",
+            "current": {"time": "2026-12-26T21:45", "temperature_2m": 12.0, "weather_code": 1},
+            "hourly": {"time": [], "temperature_2m": []},
+            "daily": {
+                "time": (0..days).map(day).collect::<Vec<_>>(),
+                "temperature_2m_max": (0..days).map(|i| 20 + i).collect::<Vec<_>>(),
+                "temperature_2m_min": (0..days).map(|i| 10 + i).collect::<Vec<_>>(),
+                "sunrise": null,
+                "sunset": null
+            }
+        }))
+        .expect("ten-day response should parse");
+        let daily = daily_from(&response);
+        assert_eq!(daily.len(), 10);
+        assert_eq!(daily[0].date.to_string(), "2026-12-26");
+        assert_eq!(daily[9].date.to_string(), "2027-01-04");
+        assert_eq!(daily[9].temperature_max, 29.0);
+    }
+
+    #[test]
+    #[ignore = "uses the network"]
+    fn open_meteo_returns_ten_complete_days() {
+        for unit in ["celsius", "fahrenheit"] {
+            let weather = fetch_location(
+                "Hanoi",
+                "Vietnam",
+                Some(21.0245),
+                Some(105.8412),
+                "auto",
+                unit,
+                "en",
+            )
+            .unwrap();
+            assert_eq!(weather.daily.len(), FORECAST_DAYS);
+            assert_eq!(weather.daily[0].date, weather.hourly[0].time.date());
+            for pair in weather.daily.windows(2) {
+                assert_eq!(pair[1].date - pair[0].date, chrono::Duration::days(1));
+            }
+            assert!(weather.daily.iter().all(|day| day.weather_code.is_some()));
+        }
     }
 
     #[test]

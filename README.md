@@ -22,9 +22,11 @@ Extract the ZIP file and run `weather_widget.exe`. No installation is required.
 ## Features
 
 - Current temperature in the Windows system tray.
-- Hover popup with hourly temperature columns coloured by temperature.
-- Horizontal main board with current conditions, hourly forecast, daily
-  forecast, feels-like temperature, wind, UV index, and humidity.
+- Hover popup with hourly temperature columns coloured by temperature. Hold
+  the left button on the tray icon for half a second to keep it open; close it
+  with a click elsewhere or Esc.
+- Horizontal main board with current conditions, hourly forecast, 10-day
+  forecast (scroll or drag sideways for the last days), feels-like temperature, wind, UV index, and humidity.
 - Several saved cities, with quick switching from the city name or chevron.
 - City search and optional one-time Windows location detection.
 - Vietnamese and English interface.
@@ -91,8 +93,10 @@ tại, dự báo theo giờ và theo ngày. Dữ liệu thời tiết lấy từ
 
 - Nhiệt độ hiện tại trong khay hệ thống Windows.
 - Popup khi di chuột với các cột nhiệt độ theo giờ, đổi màu theo nhiệt độ.
-- Bảng chính ngang gồm thời tiết hiện tại, dự báo theo giờ, dự báo theo
-  ngày, nhiệt độ cảm nhận, gió, chỉ số UV và độ ẩm.
+  Giữ chuột trái trên biểu tượng khoảng nửa giây để popup ở lại; bấm ra ngoài
+  hoặc nhấn Esc để đóng.
+- Bảng chính ngang gồm thời tiết hiện tại, dự báo theo giờ, dự báo 10 ngày
+  (lăn chuột hoặc kéo ngang để xem các ngày cuối), nhiệt độ cảm nhận, gió, chỉ số UV và độ ẩm.
 - Lưu nhiều thành phố và chuyển nhanh bằng tên thành phố hoặc dấu mũi tên.
 - Tìm thành phố và tùy chọn xác định vị trí Windows một lần.
 - Giao diện tiếng Việt và tiếng Anh.

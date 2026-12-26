@@ -431,6 +431,17 @@ fn weekday_label(date: chrono::NaiveDate, language: &str) -> String {
     }
 }
 
+/// Heading of a day column. With ten days the same weekday comes twice, so
+/// the date goes with it.
+fn day_label(date: chrono::NaiveDate, language: &str) -> String {
+    let format = if is_vi(language) {
+        "%-d/%-m"
+    } else {
+        "%-m/%-d"
+    };
+    format!("{} {}", weekday_label(date, language), date.format(format))
+}
+
 fn weather_menu_label(flyout_open: bool, language: &str) -> &'static str {
     if flyout_open {
         tr(language, "Đóng thời tiết", "Close weather")
@@ -483,10 +494,26 @@ unsafe extern "system" fn left_click_hook(
     lparam: windows_sys::Win32::Foundation::LPARAM,
 ) -> windows_sys::Win32::Foundation::LRESULT {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, MSLLHOOKSTRUCT, WM_LBUTTONDOWN,
+        CallNextHookEx, PostMessageW, MSLLHOOKSTRUCT, WM_LBUTTONDOWN, WM_LBUTTONUP,
     };
 
-    if code >= 0 && wparam == WM_LBUTTONDOWN as usize {
+    let pressed = wparam == WM_LBUTTONDOWN as usize;
+    if code >= 0 && (pressed || wparam == WM_LBUTTONUP as usize) {
+        // The tray thread tells a click on the icon from a long press. The
+        // shell reports a click only after the release.
+        let info = &*(lparam as *const MSLLHOOKSTRUCT);
+        let tray = TRAY.hwnd.load(Ordering::SeqCst);
+        if tray != 0 {
+            let point = info.pt.x as u16 as u32 | (info.pt.y as u16 as u32) << 16;
+            PostMessageW(
+                tray as _,
+                TRAY_BUTTON_MESSAGE,
+                usize::from(pressed),
+                point as isize,
+            );
+        }
+    }
+    if code >= 0 && pressed {
         let info = &*(lparam as *const MSLLHOOKSTRUCT);
         LEFT_CLICK_X.store(info.pt.x, Ordering::SeqCst);
         LEFT_CLICK_Y.store(info.pt.y, Ordering::SeqCst);
@@ -497,7 +524,7 @@ unsafe extern "system" fn left_click_hook(
 }
 
 /// Install a process-lifetime low-level mouse hook on its own message-loop
-/// thread. It observes left-button presses only; it never blocks, modifies
+/// thread. It observes the left button only; it never blocks, modifies
 /// or swallows input, and the callback does no allocation, logging or window
 /// enumeration, so it stays well inside Windows' hook time budget.
 fn spawn_left_click_hook(log_path: PathBuf) {
@@ -3160,6 +3187,10 @@ enum AppCommand {
     },
     /// Left click on the tray icon.
     TrayClick,
+    /// The left button was held on the tray icon.
+    TrayHold,
+    /// Esc while the popup of a long press shows.
+    TrayHoldEscape,
     /// Right click on the tray icon.
     TrayMenu,
     Refresh,
@@ -3355,6 +3386,14 @@ fn note_foreground_window() {
 
 fn weather_window_is_foreground() -> bool {
     WEATHER_FOREGROUND.load(Ordering::SeqCst)
+}
+
+fn is_no_activate(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE,
+    };
+
+    unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE as isize != 0 }
 }
 
 /// Make a popup a no-activate window with a transparent background, so
@@ -3598,14 +3637,39 @@ fn set_glass_active(surface: GlassSurface, active: bool) {
         Ordering::SeqCst,
     );
     if let Some(ctx) = HOST_BACKDROP_CONTEXT.get() {
-        ctx.request_repaint_of(match surface {
-            GlassSurface::Flyout => egui::ViewportId::ROOT,
-            GlassSurface::ContextMenu => context_menu_viewport_id(),
-            GlassSurface::Settings => settings_viewport_id(),
-            GlassSurface::Hourly => hourly_popup_viewport_id(),
-            GlassSurface::Cities => city_menu_viewport_id(),
-            GlassSurface::About => about_viewport_id(),
-        });
+        note_glass_change(ctx, surface);
+    }
+}
+
+/// Surfaces, by `GlassSurface` bit, whose blur came or went since the last
+/// root frame.
+static GLASS_CHANGED: AtomicU32 = AtomicU32::new(0);
+
+/// Called on the backdrop thread, when a popup may just have been removed.
+/// Naming a removed viewport to egui brings it back without its settings,
+/// and if another window than the root finishes its frame next, eframe opens
+/// a real, empty "egui window" for it. So only the root is woken here;
+/// `repaint_changed_glass` passes it on.
+fn note_glass_change(ctx: &egui::Context, surface: GlassSurface) {
+    GLASS_CHANGED.fetch_or(1 << surface as u32, Ordering::SeqCst);
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
+}
+
+/// Must run inside the root frame: viewports it does not show are dropped at
+/// its end.
+fn repaint_changed_glass(ctx: &egui::Context) {
+    let changed = GLASS_CHANGED.swap(0, Ordering::SeqCst);
+    for surface in GlassSurface::ALL {
+        if changed & (1 << surface as u32) != 0 {
+            ctx.request_repaint_of(match surface {
+                GlassSurface::Flyout => egui::ViewportId::ROOT,
+                GlassSurface::ContextMenu => context_menu_viewport_id(),
+                GlassSurface::Settings => settings_viewport_id(),
+                GlassSurface::Hourly => hourly_popup_viewport_id(),
+                GlassSurface::Cities => city_menu_viewport_id(),
+                GlassSurface::About => about_viewport_id(),
+            });
+        }
     }
 }
 
@@ -4856,15 +4920,27 @@ const TRAY_ICON_ID: u32 = 1;
 const TRAY_CALLBACK_MESSAGE: u32 = 0x8000 + 0x51; // WM_APP + 0x51
 const TRAY_UPDATE_MESSAGE: u32 = 0x8000 + 0x52;
 const TRAY_WAKE_MESSAGE: u32 = 0x8000 + 0x53;
+/// Left button pressed (wparam 1) or released (0) anywhere; the position is
+/// packed in lparam.
+const TRAY_BUTTON_MESSAGE: u32 = 0x8000 + 0x54;
 const TRAY_HOVER_TIMER: usize = 1;
 const TRAY_RETRY_TIMER: usize = 2;
 const TRAY_FOREGROUND_TIMER: usize = 3;
+const TRAY_PRESS_TIMER: usize = 4;
 const TRAY_HOVER_POLL_MS: u32 = 50;
+const TRAY_PRESS_POLL_MS: u32 = 25;
 const TRAY_FOREGROUND_POLL_MS: u32 = 100;
 const TRAY_HOVER_OPEN_MS: u64 = 250;
 const TRAY_HOVER_CLOSE_MS: u64 = 120;
 /// The shell can report one activation twice (double-click, Enter key).
 const TRAY_CLICK_DEBOUNCE_MS: u64 = 300;
+/// Holding the left button on the icon this long opens the hourly popup.
+const TRAY_HOLD_MS: u64 = 500;
+/// A click the shell reports this long after a release still belongs to it.
+const TRAY_RELEASE_GRACE_MS: u64 = 1_000;
+
+/// The popup of a long press shows; the tray thread then watches for Esc.
+static POPUP_HELD: AtomicBool = AtomicBool::new(false);
 
 /// Text drawn in the tray icon. The degree sign is dropped when three
 /// characters already fill the icon.
@@ -4919,6 +4995,83 @@ impl HoverState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PressPhase {
+    #[default]
+    Idle,
+    /// Down on the icon, or released again before it became a long press.
+    Pressed,
+    /// Was held long enough.
+    Held,
+    /// The pointer left the icon with the button down.
+    Dragged,
+}
+
+/// Tells click, long press, drag and double-click on the tray icon apart, so
+/// that one press never does two things.
+#[derive(Debug, Default)]
+struct PressState {
+    phase: PressPhase,
+    since: u64,
+    released: Option<u64>,
+    /// Second press of a double-click: the first one already did its action.
+    double: bool,
+}
+
+impl PressState {
+    /// The button went down on the icon.
+    fn down(&mut self, now: u64, double_click_ms: u64) {
+        let clicked =
+            self.released.is_some() && matches!(self.phase, PressPhase::Pressed | PressPhase::Idle);
+        *self = Self {
+            phase: PressPhase::Pressed,
+            since: now,
+            released: None,
+            double: clicked && now.saturating_sub(self.since) <= double_click_ms,
+        };
+    }
+
+    /// Still undecided between a click and a long press.
+    fn waiting(&self) -> bool {
+        self.phase == PressPhase::Pressed && self.released.is_none()
+    }
+
+    /// Returns true once, when the press becomes a long press.
+    fn step(&mut self, inside: bool, now: u64) -> bool {
+        if !self.waiting() {
+            return false;
+        }
+        if !inside {
+            self.phase = PressPhase::Dragged;
+        } else if now.saturating_sub(self.since) >= TRAY_HOLD_MS {
+            self.phase = PressPhase::Held;
+        }
+        self.phase == PressPhase::Held
+    }
+
+    /// The button went up. Like `step`, for a release before the next poll.
+    fn up(&mut self, inside: bool, now: u64) -> bool {
+        let held = self.step(inside, now);
+        self.released.get_or_insert(now);
+        held
+    }
+
+    /// Whether a click reported by the shell counts. Without a recent press
+    /// (touch, no mouse hook) it does.
+    fn click(&mut self, now: u64) -> bool {
+        let recent = self
+            .released
+            .is_none_or(|at| now.saturating_sub(at) < TRAY_RELEASE_GRACE_MS);
+        self.released.get_or_insert(now);
+        match self.phase {
+            _ if !recent => true,
+            PressPhase::Idle => true,
+            PressPhase::Pressed => !self.double,
+            PressPhase::Held | PressPhase::Dragged => false,
+        }
+    }
+}
+
 /// Whether the hover popup shows together with the right-click menu.
 #[derive(Debug, Default)]
 struct PopupWithMenu {
@@ -4929,6 +5082,8 @@ struct PopupWithMenu {
     /// Closed together with the menu: stay closed until the pointer leaves
     /// the icon.
     dismissed: bool,
+    /// Opened by a long press: stays without the pointer until it is closed.
+    held: bool,
 }
 
 impl PopupWithMenu {
@@ -4936,8 +5091,25 @@ impl PopupWithMenu {
         if self.menu_open {
             self.pinned
         } else {
-            hovered && !self.dismissed
+            self.held || hovered && !self.dismissed
         }
+    }
+
+    /// Long press on the icon: keep the popup, open it if necessary. An open
+    /// menu goes away.
+    fn hold(&mut self) {
+        *self = Self {
+            held: true,
+            ..Self::default()
+        };
+    }
+
+    /// Close the popup of a long press, also with the pointer on the icon.
+    /// Returns whether there was one.
+    fn release(&mut self) -> bool {
+        let held = std::mem::take(&mut self.held);
+        self.dismissed |= held;
+        held
     }
 
     /// Right click on the icon toggles the menu and never closes the popup
@@ -4947,6 +5119,7 @@ impl PopupWithMenu {
             *self = Self::default();
         } else {
             self.pinned = self.popup_open(hovered);
+            self.held = false;
             self.menu_open = true;
         }
         self.menu_open
@@ -5146,6 +5319,27 @@ fn cursor_position() -> Option<(i32, i32)> {
         .then_some((point.x, point.y))
 }
 
+/// Whether Esc is down or was pressed since the last call. Only read, never
+/// taken from the app that has the focus: the popup itself cannot have it.
+fn escape_pressed() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+
+    unsafe { GetAsyncKeyState(VK_ESCAPE as i32) != 0 }
+}
+
+/// Give the focus to the hidden tray window before the menu closes. Hiding
+/// the active window makes Windows activate the app's next one, which is the
+/// weather window: it came forward for a moment before the window chosen in
+/// the menu was ready.
+fn park_foreground() {
+    let hwnd = TRAY.hwnd.load(Ordering::SeqCst);
+    if hwnd != 0 {
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd as _);
+        }
+    }
+}
+
 /// Small-icon size of the taskbar's monitor (20 px at 125%).
 fn tray_icon_size() -> i32 {
     use windows_sys::Win32::UI::{
@@ -5252,7 +5446,7 @@ unsafe extern "system" fn tray_window_proc(
     let taskbar_created = TASKBAR_CREATED.with(std::cell::Cell::get);
     if matches!(
         message,
-        TRAY_CALLBACK_MESSAGE | TRAY_UPDATE_MESSAGE | WM_TIMER
+        TRAY_CALLBACK_MESSAGE | TRAY_UPDATE_MESSAGE | TRAY_BUTTON_MESSAGE | WM_TIMER
     ) || (message == taskbar_created && message != 0)
     {
         TRAY_QUEUE.with(|queue| queue.borrow_mut().push((message, wparam, lparam)));
@@ -5268,6 +5462,10 @@ struct TrayThread {
     added: bool,
     icon: windows_sys::Win32::UI::WindowsAndMessaging::HICON,
     hover: HoverState,
+    press: PressState,
+    /// The icon at the running press; fixed, so a drag can leave it.
+    press_rect: PhysicalRect,
+    button_down: bool,
     last_click: Option<u64>,
     /// Pointer position of the last message from the icon itself.
     last_point: (i32, i32),
@@ -5363,9 +5561,77 @@ impl TrayThread {
         }
     }
 
+    fn begin_press(&mut self, point: (i32, i32)) {
+        use windows_sys::Win32::UI::{
+            Input::KeyboardAndMouse::GetDoubleClickTime, WindowsAndMessaging::SetTimer,
+        };
+
+        self.press_rect = icon_rect_near(tray_icon_rect(), point);
+        unsafe {
+            self.press.down(monotonic_ms(), GetDoubleClickTime() as u64);
+            SetTimer(self.hwnd, TRAY_PRESS_TIMER, TRAY_PRESS_POLL_MS, None);
+        }
+    }
+
+    /// The left button changed somewhere on the screen.
+    fn mouse_button(&mut self, pressed: bool, point: (i32, i32)) {
+        self.button_down = pressed;
+        if !pressed {
+            if self
+                .press
+                .up(point_in_rect(point, self.press_rect), monotonic_ms())
+            {
+                self.long_press();
+            }
+            return;
+        }
+        if POPUP_HELD.load(Ordering::SeqCst) {
+            // Maybe a click outside the popup: do not wait for the wake pump.
+            self.wake_ui();
+        }
+        // The position alone is not enough: for an icon in the hidden-icons
+        // panel it is only known while the pointer is being followed.
+        if self.hover.entered.is_some() && point_in_rect(point, self.icon_rect()) {
+            self.begin_press(point);
+        } else {
+            self.press = PressState::default();
+        }
+    }
+
+    fn poll_press(&mut self) {
+        let inside = cursor_position().is_some_and(|point| point_in_rect(point, self.press_rect));
+        if self.press.step(inside, monotonic_ms()) {
+            self.long_press();
+        }
+        if !self.press.waiting() {
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::KillTimer(self.hwnd, TRAY_PRESS_TIMER);
+            }
+        }
+    }
+
+    fn long_press(&mut self) {
+        // An open popup stays where it is.
+        if !self.hover.open {
+            *TRAY
+                .anchor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = self.press_rect;
+        }
+        // Forget an Esc from before.
+        escape_pressed();
+        // Not `send`: nothing may take the focus.
+        let _ = self.command_tx.send(AppCommand::TrayHold);
+        self.wake_ui();
+    }
+
     fn poll_hover(&mut self) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
+        if self.press.waiting() && !self.hover.open {
+            // Do not flash the popup during a click; the timer keeps running.
+            return;
+        }
         let inside = cursor_position().is_some_and(|point| point_in_rect(point, self.icon_rect()));
         let was_open = self.hover.open;
         let polling = self.hover.step(inside, monotonic_ms());
@@ -5385,13 +5651,29 @@ impl TrayThread {
     fn handle(&mut self, message: u32, wparam: usize, lparam: isize) {
         use windows_sys::Win32::UI::{
             Shell::{NIN_POPUPOPEN, NIN_SELECT},
-            WindowsAndMessaging::{KillTimer, WM_CONTEXTMENU, WM_MOUSEMOVE, WM_TIMER},
+            WindowsAndMessaging::{
+                KillTimer, WM_CONTEXTMENU, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_TIMER,
+            },
         };
         const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 
         match message {
             TRAY_UPDATE_MESSAGE => self.update_icon(),
-            WM_TIMER if wparam == TRAY_FOREGROUND_TIMER => note_foreground_window(),
+            WM_TIMER if wparam == TRAY_FOREGROUND_TIMER => {
+                note_foreground_window();
+                if POPUP_HELD.load(Ordering::SeqCst) && escape_pressed() {
+                    let _ = self.command_tx.send(AppCommand::TrayHoldEscape);
+                    self.wake_ui();
+                }
+            }
+            WM_TIMER if wparam == TRAY_PRESS_TIMER => self.poll_press(),
+            TRAY_BUTTON_MESSAGE => self.mouse_button(
+                wparam != 0,
+                (
+                    (lparam & 0xFFFF) as u16 as i16 as i32,
+                    ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32,
+                ),
+            ),
             WM_TIMER if wparam == TRAY_HOVER_TIMER => self.poll_hover(),
             WM_TIMER if wparam == TRAY_RETRY_TIMER => {
                 unsafe {
@@ -5413,7 +5695,9 @@ impl TrayThread {
                         let repeated = self
                             .last_click
                             .is_some_and(|last| now.saturating_sub(last) < TRAY_CLICK_DEBOUNCE_MS);
-                        if !repeated {
+                        // The keyboard has no press to compare with.
+                        let counts = event == NIN_KEYSELECT || self.press.click(now);
+                        if counts && !repeated {
                             self.last_click = Some(now);
                             self.hover.click();
                             self.publish_hover();
@@ -5427,6 +5711,12 @@ impl TrayThread {
                             self.remember_anchor();
                         }
                         self.send(AppCommand::TrayMenu);
+                    }
+                    // Pressed before the pointer was being followed.
+                    WM_LBUTTONDOWN if self.button_down && !self.press.waiting() => {
+                        if self.press.phase == PressPhase::Idle {
+                            self.begin_press(self.last_point);
+                        }
                     }
                     WM_MOUSEMOVE | NIN_POPUPOPEN => self.poll_hover(),
                     _ => {}
@@ -5487,6 +5777,9 @@ fn spawn_tray_icon(ctx: egui::Context, command_tx: Sender<AppCommand>, log_path:
             added: false,
             icon: std::ptr::null_mut(),
             hover: HoverState::default(),
+            press: PressState::default(),
+            press_rect: (0.0, 0.0, 0.0, 0.0),
+            button_down: false,
             last_click: None,
             last_point: (0, 0),
             command_tx,
@@ -6002,6 +6295,10 @@ struct App {
     last_appearance_check: Instant,
     context_menu_open: Arc<AtomicBool>,
     popup_with_menu: PopupWithMenu,
+    /// When the popup of a long press opened, in `monotonic_ms`.
+    popup_held_at: u64,
+    /// When Esc closed it: the same key press must not close the main window.
+    popup_escaped: Option<Instant>,
     /// Physical places of the open hover popup and menu, fixed while open.
     hourly_popup_rect: Option<[f64; 4]>,
     context_menu_rect: Option<[f64; 4]>,
@@ -6148,6 +6445,8 @@ impl App {
             last_appearance_check: Instant::now(),
             context_menu_open: Arc::new(AtomicBool::new(false)),
             popup_with_menu: PopupWithMenu::default(),
+            popup_held_at: 0,
+            popup_escaped: None,
             hourly_popup_rect: None,
             context_menu_rect: None,
             context_menu_has_focus: Arc::new(AtomicBool::new(false)),
@@ -6507,12 +6806,22 @@ impl App {
                         ),
                     );
                     self.close_context_menu(ctx);
+                    self.popup_with_menu.release();
                     match action {
                         TrayClickAction::Open => self.set_window_visible(ctx, true),
                         TrayClickAction::Raise => self.raise_weather_window(ctx),
                         TrayClickAction::Close => self.set_window_visible(ctx, false),
                     }
                 }
+                AppCommand::TrayHold => {
+                    append_log(&self.log_path, "tray icon long press; hourly popup opened");
+                    if self.context_menu_open.load(Ordering::SeqCst) {
+                        self.close_context_menu(ctx);
+                    }
+                    self.popup_with_menu.hold();
+                    self.popup_held_at = monotonic_ms();
+                }
+                AppCommand::TrayHoldEscape => self.escape_popup(),
                 AppCommand::TrayMenu => {
                     self.sync_popup_with_menu();
                     let hovered = TRAY.hovered.load(Ordering::SeqCst);
@@ -6543,6 +6852,13 @@ impl App {
                 }
                 AppCommand::CloseCityMenu => self.close_city_menu(ctx),
             }
+        }
+    }
+
+    fn escape_popup(&mut self) {
+        if self.popup_with_menu.release() {
+            append_log(&self.log_path, "Esc; closing hourly popup");
+            self.popup_escaped = Some(Instant::now());
         }
     }
 
@@ -6615,6 +6931,21 @@ impl App {
                 inside,
             ) {
                 self.close_city_menu(ctx);
+            }
+        }
+        if self.popup_with_menu.held {
+            let inside = visible_window_rect_by_title(HOURLY_POPUP_TITLE)
+                .into_iter()
+                .chain(tray_icon_rect())
+                .chain([tray_anchor()])
+                .any(|rect| point_in_rect(point, rect));
+            if outside_click_closes_menu(
+                LEFT_CLICK_TICK_MS.load(Ordering::SeqCst),
+                Some(self.popup_held_at),
+                inside,
+            ) {
+                append_log(&self.log_path, "outside left click; closing hourly popup");
+                self.popup_with_menu.release();
             }
         }
         if !self.context_menu_open.load(Ordering::SeqCst) {
@@ -7360,6 +7691,7 @@ impl App {
             TRAY.hovered.load(Ordering::SeqCst),
             self.context_menu_open.load(Ordering::SeqCst),
         );
+        POPUP_HELD.store(self.popup_with_menu.held, Ordering::SeqCst);
     }
 
     /// City name for the header of the main window.
@@ -7446,6 +7778,12 @@ impl App {
             // Not showing the viewport closes its window.
             return;
         }
+        // Created hidden like Settings: a new window is first shown empty and
+        // in the default size of Windows.
+        let created = find_window_by_title(HOURLY_POPUP_TITLE).is_some();
+        if !created {
+            ctx.request_repaint_after(Duration::from_millis(10));
+        }
         let pixels_per_point = ctx.pixels_per_point().max(0.5) as f64;
         let [x, y, width, height] = self
             .place_hourly_popup(pixels_per_point)
@@ -7460,7 +7798,7 @@ impl App {
             .with_window_level(egui::viewport::WindowLevel::AlwaysOnTop)
             .with_active(false)
             .with_taskbar(false)
-            .with_visible(true);
+            .with_visible(created);
         let data = self.hourly_popup_data();
         ctx.show_viewport_deferred(
             hourly_popup_viewport_id(),
@@ -7471,6 +7809,8 @@ impl App {
                         .prepared_hwnd
                         .load(Ordering::SeqCst)
                         != hwnd as usize
+                        // winit resets the style when it shows the window.
+                        || !is_no_activate(hwnd)
                     {
                         ensure_no_activate(hwnd);
                     }
@@ -7875,6 +8215,9 @@ impl App {
                     }
                     close_menu("item selected");
                 } else if let Some(command) = selected {
+                    if matches!(command, AppCommand::OpenSettings | AppCommand::OpenAbout) {
+                        park_foreground();
+                    }
                     let _ = command_tx.send(command);
                     close_menu("item selected");
                 }
@@ -7996,6 +8339,7 @@ impl eframe::App for App {
             },
         ));
 
+        repaint_changed_glass(ctx);
         self.process_main_drag(ctx);
         self.sync_minimized(ctx);
         // Before anything below can ask for it, so that it runs a frame later.
@@ -8060,7 +8404,16 @@ impl eframe::App for App {
         );
         self.sync_glass_backdrops(ctx);
 
-        let escape = self.visible && ctx.input(|input| input.key_pressed(egui::Key::Escape));
+        let mut escape = self.visible && ctx.input(|input| input.key_pressed(egui::Key::Escape));
+        if escape {
+            // One key press closes one thing, the popup first.
+            self.escape_popup();
+            ctx.request_repaint();
+            escape = self
+                .popup_escaped
+                .take()
+                .is_none_or(|at| at.elapsed() > Duration::from_millis(300));
+        }
         if escape && self.city_menu.is_some() {
             self.close_city_menu(ctx);
         } else if escape {
@@ -8176,7 +8529,8 @@ const PANEL_FOOTER_HEIGHT: f32 = 32.0;
 const PANEL_GAP: f32 = 10.0;
 const PANEL_LEFT_WIDTH: f32 = 212.0;
 const HOUR_COLUMN_WIDTH: f32 = 52.0;
-const DAY_COLUMN_WIDTH: f32 = 70.0;
+/// Seven of the ten days show at full width; the rest scroll into view.
+const DAY_COLUMN_WIDTH: f32 = 80.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct PanelLayout {
@@ -8779,7 +9133,7 @@ fn weather_strips(
         .daily
         .iter()
         .filter(|day| today.is_none_or(|today| day.date >= today))
-        .take(7)
+        .take(weather::FORECAST_DAYS)
         .collect();
     let coldest = days
         .iter()
@@ -8807,7 +9161,7 @@ fn weather_strips(
             let label = if today.is_none_or(|today| today == day.date) && index == 0 {
                 tr(language, "Hôm nay", "Today").to_string()
             } else {
-                weekday_label(day.date, language)
+                day_label(day.date, language)
             };
             text(
                 painter,
@@ -9234,6 +9588,10 @@ mod tests {
             (15.0, 15.2),
             (24.0, 39.0),
             (12.0, 20.0),
+            (14.0, 22.0),
+            // The extremes of all ten days are among the hidden ones.
+            (-15.0, 5.0),
+            (25.0, 42.0),
         ]
         .iter()
         .enumerate()
@@ -9246,7 +9604,7 @@ mod tests {
             wind_speed: None,
             sunrise: None,
             sunset: None,
-            weather_code: Some([61, 2, 0, 3, 45, 95, 71][index]),
+            weather_code: Some([61, 2, 0, 3, 45, 95, 71, 1, 80, 96][index]),
             uv_index_max: None,
         })
         .collect();
@@ -9354,10 +9712,11 @@ mod tests {
                     }
                     let output = run_panel(&ctx, size, &panel, Vec::new());
                     let texts = panel_texts(&output);
-                    // Every day is on screen without scrolling at full width.
+                    // The first seven of the ten days show without scrolling.
                     let highs = snapshot
                         .daily
                         .iter()
+                        .take(8)
                         .filter(|day| {
                             let label = format!("{}°", day.temperature_max.round() as i64);
                             texts.iter().any(|(text, ..)| *text == label)
@@ -9469,6 +9828,134 @@ mod tests {
         assert!(shows(&output, "19:00") && !shows(&output, "20:00"));
         // The days did not move.
         assert!(shows(&output, "T6") || shows(&output, "Hôm nay"));
+    }
+
+    #[test]
+    fn all_ten_days_can_be_reached_by_wheel_and_drag() {
+        for (language, fahrenheit) in [("vi", false), ("en", true)] {
+            for wheel in [true, false] {
+                let settings = Settings {
+                    city: "Hanoi".into(),
+                    language: language.into(),
+                    temperature_unit: if fahrenheit { "fahrenheit" } else { "celsius" }.into(),
+                    ..Settings::default()
+                };
+                let snapshot = panel_snapshot(fahrenheit);
+                let panel = WeatherPanel {
+                    settings: &settings,
+                    snapshot: Some(&snapshot),
+                    location: "Hà Nội".into(),
+                    footer: String::new(),
+                    failed: false,
+                    cities_open: false,
+                    now: snapshot.updated_at,
+                };
+                let size = egui::vec2(840.0, 480.0);
+                let ctx = lato_context(1.25);
+                let card = panel_layout(egui::Rect::from_min_size(egui::Pos2::ZERO, size)).daily;
+                let pointer = card.center();
+                let [moved, press, release] = click_events(pointer);
+                for _ in 0..5 {
+                    run_panel(&ctx, size, &panel, Vec::new());
+                }
+                run_panel(&ctx, size, &panel, vec![moved]);
+                let mut seen = std::collections::BTreeSet::new();
+                let mut look = |output: &egui::FullOutput| {
+                    let mut days = Vec::new();
+                    for (text, rect, clip) in panel_texts(output) {
+                        let whole = clip.expand(0.6).contains_rect(rect);
+                        if !card.contains(rect.center()) || !whole {
+                            continue;
+                        }
+                        if text.contains('/') || text == tr(language, "Hôm nay", "Today") {
+                            days.push(text.clone());
+                        }
+                        seen.insert(text);
+                    }
+                    days
+                };
+                let first = look(&run_panel(&ctx, size, &panel, Vec::new()));
+                assert_eq!(first.len(), 7, "{first:?}");
+                if !wheel {
+                    run_panel(&ctx, size, &panel, vec![press]);
+                }
+                let mut last = Vec::new();
+                for step in 1..=40 {
+                    let event = if wheel {
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Line,
+                            delta: egui::vec2(0.0, -1.0),
+                            modifiers: egui::Modifiers::NONE,
+                        }
+                    } else {
+                        egui::Event::PointerMoved(pointer - egui::vec2(step as f32 * 8.0, 0.0))
+                    };
+                    last = look(&run_panel(&ctx, size, &panel, vec![event]));
+                }
+                run_panel(&ctx, size, &panel, vec![release]);
+                assert_eq!(last.len(), 7, "{last:?}");
+                for (index, day) in snapshot.daily.iter().enumerate() {
+                    let label = if index == 0 {
+                        tr(language, "Hôm nay", "Today").to_string()
+                    } else {
+                        day_label(day.date, language)
+                    };
+                    for text in [
+                        label,
+                        format!("{}°", day.temperature_max.round() as i64),
+                        format!("{}°", day.temperature_min.round() as i64),
+                    ] {
+                        assert!(seen.contains(&text), "{language}: '{text}' never shown");
+                    }
+                }
+                assert!(last.contains(&day_label(snapshot.daily[9].date, language)));
+            }
+        }
+    }
+
+    #[test]
+    fn day_labels_tell_the_same_weekday_apart() {
+        let date = |day| chrono::NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
+        assert_ne!(day_label(date(20), "vi"), day_label(date(27), "vi"));
+        assert!(day_label(date(27), "vi").ends_with(" 27/12"));
+        assert_eq!(day_label(date(27), "en"), "Sun 12/27");
+    }
+
+    #[test]
+    fn old_seven_day_cache_is_read_and_shown_without_empty_columns() {
+        let folder = test_folder("seven-days");
+        let cache = folder.join("weather.json");
+        let mut old = panel_snapshot(false);
+        old.daily.truncate(7);
+        save_cache(&cache, &old).unwrap();
+        let settings = Settings {
+            city: "Hanoi".into(),
+            country: "Vietnam".into(),
+            ..Settings::default()
+        };
+        let snapshot = load_city_cache(&cache, &settings).expect("old cache is still valid");
+        assert_eq!(snapshot.daily.len(), 7);
+        let panel = WeatherPanel {
+            settings: &settings,
+            snapshot: Some(&snapshot),
+            location: "Hà Nội".into(),
+            footer: String::new(),
+            failed: false,
+            cities_open: false,
+            now: snapshot.updated_at,
+        };
+        let size = egui::vec2(840.0, 480.0);
+        let ctx = lato_context(1.25);
+        run_panel(&ctx, size, &panel, Vec::new());
+        let texts = panel_texts(&run_panel(&ctx, size, &panel, Vec::new()));
+        let labels: Vec<_> = snapshot.daily[1..]
+            .iter()
+            .map(|day| day_label(day.date, &settings.language))
+            .collect();
+        assert!(labels
+            .iter()
+            .all(|label| texts.iter().any(|(text, ..)| text == label)));
+        let _ = fs::remove_dir_all(folder);
     }
 
     #[test]
@@ -10323,6 +10810,123 @@ longitude = 10.0
         let mut state = PopupWithMenu::default();
         assert!(state.right_click(false));
         assert!(!state.popup_open(true));
+    }
+
+    #[test]
+    fn a_closed_menu_does_not_come_back_as_an_empty_window() {
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        let (menu, settings) = (context_menu_viewport_id(), settings_viewport_id());
+        let root_frame = |with_menu: bool| {
+            ctx.run(egui::RawInput::default(), |ctx| {
+                repaint_changed_glass(ctx);
+                for id in [Some(settings), with_menu.then_some(menu)]
+                    .into_iter()
+                    .flatten()
+                {
+                    ctx.show_viewport_deferred(id, egui::ViewportBuilder::default(), |_, _| {});
+                }
+            })
+        };
+        // Whether the windows after a frame of Settings include the menu.
+        let menu_after_settings_frame = || {
+            let mut input = egui::RawInput {
+                viewport_id: settings,
+                ..Default::default()
+            };
+            input.viewports.insert(settings, Default::default());
+            ctx.run(input, |_| {}).viewport_output.contains_key(&menu)
+        };
+        root_frame(true);
+        root_frame(false);
+        assert!(!menu_after_settings_frame());
+        note_glass_change(&ctx, GlassSurface::ContextMenu);
+        assert!(!menu_after_settings_frame());
+        assert!(!root_frame(false).viewport_output.contains_key(&menu));
+        assert!(!menu_after_settings_frame());
+        // What used to happen.
+        ctx.request_repaint_of(menu);
+        assert!(menu_after_settings_frame());
+    }
+
+    #[test]
+    fn tray_press_is_a_click_a_long_press_or_nothing() {
+        const DOUBLE: u64 = 500;
+        // Short click: the shell's click counts.
+        let mut press = PressState::default();
+        press.down(1_000, DOUBLE);
+        assert!(!press.step(true, 1_400) && !press.up(true, 1_450));
+        assert!(press.click(1_460));
+
+        // Long press: fires once, and the click after the release does not
+        // count, however late the release is.
+        press.down(5_000, DOUBLE);
+        assert!(!press.step(true, 5_000 + TRAY_HOLD_MS - 1));
+        assert!(press.step(true, 5_000 + TRAY_HOLD_MS));
+        assert!(!press.step(true, 6_000) && !press.up(true, 9_000));
+        assert!(!press.click(9_010) && !press.click(9_020));
+        // The next click right after it is a normal one.
+        press.down(9_200, DOUBLE);
+        assert!(!press.up(true, 9_250));
+        assert!(press.click(9_260));
+
+        // Released between two polls: still exactly one action.
+        press.down(20_000, DOUBLE);
+        assert!(press.up(true, 20_510));
+        assert!(!press.click(20_520));
+
+        // Dragged off the icon: nothing, also after coming back.
+        press.down(30_000, DOUBLE);
+        assert!(!press.step(false, 30_100) && !press.step(true, 31_000));
+        assert!(!press.up(true, 31_100) && !press.click(31_110));
+
+        // Double-click: only the first click counts, also a slow one.
+        press.down(40_000, DOUBLE);
+        press.up(true, 40_050);
+        assert!(press.click(40_060));
+        press.down(40_450, DOUBLE);
+        press.up(true, 40_500);
+        assert!(!press.click(40_510));
+        // Two separate clicks both count.
+        press.down(42_000, DOUBLE);
+        press.up(true, 42_050);
+        assert!(press.click(42_060));
+
+        // Clicks without a recent press: touch, or no mouse hook.
+        assert!(PressState::default().click(1));
+        press.down(50_000, DOUBLE);
+        press.step(true, 50_600);
+        press.up(true, 50_700);
+        assert!(press.click(50_700 + TRAY_RELEASE_GRACE_MS));
+    }
+
+    #[test]
+    fn long_press_popup_stays_until_it_is_closed() {
+        let mut state = PopupWithMenu::default();
+        state.hold();
+        state.sync(false, false);
+        assert!(state.popup_open(false), "stays without the pointer");
+        // Closed with the pointer still on the icon: it does not come back
+        // until the pointer has left once.
+        assert!(state.release());
+        assert!(!state.popup_open(true));
+        assert!(!state.release());
+        state.sync(false, false);
+        assert!(state.popup_open(true) && !state.popup_open(false));
+
+        // Right click opens the menu beside it; both close together.
+        state.hold();
+        assert!(state.right_click(false));
+        state.sync(false, true);
+        assert!(state.popup_open(false));
+        state.sync(false, false);
+        assert!(!state.popup_open(false));
+
+        // Long press with the menu open: only the popup is left.
+        assert!(state.right_click(true));
+        state.hold();
+        state.sync(false, false);
+        assert!(state.popup_open(false) && !state.menu_open);
     }
 
     #[test]
