@@ -13,6 +13,12 @@ data comes from [Open-Meteo](https://open-meteo.com/); no API key is required.
 
 <img width="557" height="216" alt="image" src="https://github.com/user-attachments/assets/761d3085-094e-454b-845f-00b7350f987f" />
 
+## Download
+
+Download the latest portable Windows build from the [Releases page](https://github.com/Nanichoke/WeatherWidget/releases/latest).
+
+Extract the ZIP file and run `weather_widget.exe`. No installation is required.
+
 ## Features
 
 - Current temperature in the Windows system tray.
