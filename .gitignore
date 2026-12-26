@@ -1,0 +1,7 @@
+/target/
+*.pdb
+/settings.toml
+/cache/
+*.log
+*.bak
+*.bak-*

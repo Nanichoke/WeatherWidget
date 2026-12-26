@@ -1,0 +1,27 @@
+# The app creates the real settings file at:
+# %APPDATA%\WeatherWidget\settings.toml
+# Right-click the tray icon and choose Settings... to choose a location.
+city = ""
+country = ""
+# Use an IANA timezone such as "Asia/Ho_Chi_Minh", or "auto".
+timezone = "auto"
+# "celsius" or "fahrenheit"
+temperature_unit = "celsius"
+# Clamped to 5 through 1440 minutes.
+refresh_minutes = 30
+# "vi" or "en"
+language = "vi"
+# "light", "dark", or "system" (follow the Windows app theme).
+# Older settings files without this line keep the dark theme.
+theme = "dark"
+# Optional decimal-degree coordinates. Set both or leave both unset.
+# latitude = 0.0
+# longitude = 0.0
+# Saved cities for the list in the weather window. The fields above are the
+# city being shown; the app adds it here by itself. Keep this at the end.
+# [[cities]]
+# city = "Tokyo"
+# country = "Japan"
+# latitude = 35.6895
+# longitude = 139.6917
+# timezone = "auto"
