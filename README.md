@@ -5,17 +5,13 @@ current temperature in the system tray, shows hourly columns on hover, and
 opens a horizontal forecast board with hourly and daily forecasts. Weather
 data comes from [Open-Meteo](https://open-meteo.com/); no API key is required.
 
-<img width="1050" height="607" alt="image" src="https://github.com/user-attachments/assets/aeae1e45-0d61-4268-9d49-80d6fde85806" />
+![WeatherWidget in dark theme](docs/images/weatherwidget-dark.png)
 
-<img width="1050" height="597" alt="image" src="https://github.com/user-attachments/assets/642b471e-63ab-4d5e-b059-b883968ba2ef" />
-
-<img width="605" height="287" alt="image" src="https://github.com/user-attachments/assets/6f9fbc7c-46c9-46ee-9897-3bcbd5c2b6aa" />
-
-<img width="557" height="216" alt="image" src="https://github.com/user-attachments/assets/761d3085-094e-454b-845f-00b7350f987f" />
+![WeatherWidget in light theme](docs/images/weatherwidget-light.png)
 
 ## Download
 
-Download the latest portable Windows build from the [Releases page](https://github.com/Nanichoke/WeatherWidget/releases/latest).
+Download the latest portable Windows build from the [Releases page](https://github.com/Nanichoke/WeatherWidget/releases).
 
 Extract the ZIP file and run `weather_widget.exe`. No installation is required.
 
@@ -39,6 +35,7 @@ Extract the ZIP file and run `weather_widget.exe`. No installation is required.
   behind it without closing it; the taskbar or tray icon brings it back.
 - Per-city offline cache, automatic refresh, and optional Start with Windows.
 - About window from the tray icon's right-click menu.
+- Update check with one-click, checksum-verified updates from GitHub Releases.
 
 ## Build
 
@@ -70,6 +67,29 @@ Open-Meteo.
 
 See [`settings.example.toml`](settings.example.toml) for the available
 settings. The app reloads settings automatically while it is running.
+
+## Updates
+
+WeatherWidget 0.1.2 and later can update itself. Version 0.1.1 has no updater,
+so replace that one by hand once.
+
+- **Checking:** the app looks for a new release on this GitHub repository
+  shortly after it starts and then at most once every 24 hours. If there is
+  nothing new, or GitHub cannot be reached, it stays quiet. To check yourself,
+  right-click the tray icon and choose **Check for updates**, or use the button
+  in **About**.
+- **You decide:** nothing is downloaded or installed until you click
+  **Update now**. When the download is ready, **Restart now** installs it and
+  reopens the app. **Later** hides the notice on the weather board until the
+  app is restarted, and **View release** opens the release page.
+- **Checksum:** the download must match the SHA256 checksum published with the
+  release. Without a matching checksum, nothing is installed.
+- **Your folder:** only `weather_widget.exe` is replaced, in the folder it runs
+  from. Settings and cache are not changed. That folder must be writable; the
+  app never asks for administrator rights.
+- **If it cannot update itself:** download the ZIP from the
+  [releases page](https://github.com/Nanichoke/WeatherWidget/releases), exit
+  the app, and replace `weather_widget.exe`.
 
 ## Author and licence
 
@@ -111,6 +131,7 @@ tại, dự báo theo giờ và theo ngày. Dữ liệu thời tiết lấy từ
 - Bộ nhớ đệm ngoại tuyến riêng cho từng thành phố, tự làm mới và tùy chọn
   khởi động cùng Windows.
 - Cửa sổ Giới thiệu trong menu chuột phải của biểu tượng khay hệ thống.
+- Kiểm tra bản mới và cập nhật từ GitHub Releases, có đối chiếu checksum.
 
 ## Biên dịch
 
@@ -141,6 +162,29 @@ phố. Yêu cầu thời tiết gửi tọa độ đã lưu tới Open-Meteo.
 
 Xem [`settings.example.toml`](settings.example.toml) để biết các tùy chọn.
 Ứng dụng tự tải lại cài đặt trong lúc đang chạy.
+
+## Cập nhật
+
+Từ bản 0.1.2, WeatherWidget có thể tự cập nhật. Bản 0.1.1 chưa có tính năng
+này nên cần thay file bằng tay một lần.
+
+- **Kiểm tra:** ứng dụng tìm bản mới trên kho GitHub này không lâu sau khi khởi
+  động, sau đó tối đa 24 giờ một lần. Nếu không có bản mới hoặc không kết nối
+  được GitHub, ứng dụng không làm phiền bạn. Muốn tự kiểm tra, bấm chuột phải
+  vào biểu tượng khay hệ thống và chọn **Kiểm tra cập nhật**, hoặc dùng nút
+  trong cửa sổ **Giới thiệu**.
+- **Bạn quyết định:** ứng dụng chỉ tải và cài khi bạn bấm **Cập nhật ngay**.
+  Tải xong, nút **Khởi động lại** sẽ cài bản mới và mở lại ứng dụng.
+  **Để sau** ẩn thông báo trên bảng thời tiết cho đến lần khởi động sau, còn
+  **Xem bản phát hành** mở trang tải trên GitHub.
+- **Checksum:** file tải về phải khớp mã SHA256 công bố cùng bản phát hành.
+  Không có mã khớp thì ứng dụng không cài.
+- **Thư mục ứng dụng:** chỉ `weather_widget.exe` trong thư mục đang chạy được
+  thay. Cài đặt và bộ nhớ đệm giữ nguyên. Thư mục này phải cho phép ghi; ứng
+  dụng không bao giờ xin quyền quản trị.
+- **Nếu không tự cập nhật được:** tải file ZIP từ
+  [trang phát hành](https://github.com/Nanichoke/WeatherWidget/releases), thoát
+  ứng dụng rồi thay `weather_widget.exe`.
 
 ## Tác giả và giấy phép
 

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod update;
 mod weather;
 
 use anyhow::{Context, Result};
@@ -18,6 +19,7 @@ use std::{
     },
     time::{Duration, Instant, SystemTime},
 };
+use update::{UpdateAction, UpdateError, Updater};
 use weather::WeatherSnapshot;
 
 const WINDOW_TITLE: &str = "WeatherWidget";
@@ -65,10 +67,10 @@ const CITY_MENU_MAX_HEIGHT: f32 =
     CITY_MENU_PADDING * 2.0 + CITY_MENU_ROW_HEIGHT * 8.5 + CITY_MENU_ROW_GAP * 8.0;
 const SETTINGS_TITLE: &str = "WeatherWidget Settings";
 const CONTEXT_MENU_WIDTH: f32 = 224.0;
-const CONTEXT_MENU_HEIGHT: f32 = 216.0;
+const CONTEXT_MENU_HEIGHT: f32 = 250.0;
 const ABOUT_TITLE: &str = "WeatherWidget About";
 const ABOUT_WIDTH: f32 = 420.0;
-const ABOUT_HEIGHT: f32 = 438.0;
+const ABOUT_HEIGHT: f32 = 470.0;
 const ABOUT_INSET: f32 = 8.0;
 const HOST_HIDDEN_POSITION: [f32; 2] = [-10_000.0, -10_000.0];
 const HOST_HIDDEN_SIZE: [f32; 2] = [1.0, 1.0];
@@ -447,6 +449,14 @@ fn weather_menu_label(flyout_open: bool, language: &str) -> &'static str {
         tr(language, "Đóng thời tiết", "Close weather")
     } else {
         tr(language, "Mở thời tiết", "Open weather")
+    }
+}
+
+/// The menu item doubles as the badge of a version that is waiting.
+fn update_menu_label(updater: &Updater, language: &str) -> String {
+    match updater.waiting() {
+        Some((version, _)) => format!("{} {version}...", tr(language, "Có bản mới", "New version")),
+        None => UpdateAction::Check.label(language).into(),
     }
 }
 
@@ -2028,7 +2038,91 @@ fn settings_panel(
 }
 
 /// About content. Returns true when its close button was clicked.
-fn about_panel(ctx: &egui::Context, language: &str, glass: f32) -> bool {
+/// Buttons side by side across `area`, each as wide as its text needs plus an
+/// equal share of the rest. Returns the clicked one.
+fn update_buttons(
+    ui: &egui::Ui,
+    area: egui::Rect,
+    actions: &[UpdateAction],
+    language: &str,
+) -> Option<UpdateAction> {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let widths: Vec<f32> = actions
+        .iter()
+        .map(|action| {
+            let text = action.label(language).to_owned();
+            let text = ui
+                .painter()
+                .layout_no_wrap(text, font.clone(), egui::Color32::WHITE);
+            text.size().x
+        })
+        .collect();
+    let gaps = SETTINGS_COLUMN_GAP * actions.len().saturating_sub(1) as f32;
+    let spare = area.width() - gaps - widths.iter().sum::<f32>();
+    let padding = spare / actions.len().max(1) as f32;
+    let mut left = area.left();
+    let mut clicked = None;
+    for (action, width) in actions.iter().zip(widths) {
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(left, area.top()),
+            egui::vec2(width + padding, area.height()),
+        );
+        left = rect.right() + SETTINGS_COLUMN_GAP;
+        if settings_button(ui, rect, true, action.label(language)).clicked() {
+            clicked = Some(*action);
+        }
+    }
+    clicked
+}
+
+/// Status, download progress and buttons, always of the same height.
+fn update_section(ui: &mut egui::Ui, updater: &Updater, language: &str) -> Option<UpdateAction> {
+    let status = settings_row(ui, 38.0);
+    let color = if matches!(updater.phase(), update::Phase::Failed(_)) {
+        ui.visuals().error_fg_color
+    } else {
+        flyout_palette::PRIMARY()
+    };
+    let mut job = egui::text::LayoutJob::simple(
+        updater.status(language),
+        egui::FontId::proportional(13.0),
+        color,
+        status.width(),
+    );
+    job.halign = egui::Align::Center;
+    job.wrap.max_rows = 2;
+    let text = ui.painter().layout_job(job);
+    ui.painter().galley(
+        egui::pos2(status.center().x, status.center().y - text.size().y / 2.0),
+        text,
+        color,
+    );
+    ui.add_space(8.0);
+    let bar = settings_row(ui, 6.0);
+    if let Some(share) = updater.download_share() {
+        let radius = egui::CornerRadius::same(3);
+        ui.painter()
+            .rect_filled(bar, radius, flyout_palette::CONTROL());
+        let done = egui::Rect::from_min_size(
+            bar.min,
+            egui::vec2((bar.width() * share).max(6.0), bar.height()),
+        );
+        ui.painter()
+            .rect_filled(done, radius, flyout_palette::CARD_STROKE());
+    }
+    ui.add_space(10.0);
+    let row = settings_row(ui, GLASS_BUTTON_HEIGHT);
+    update_buttons(ui, row, updater.actions(), language)
+}
+
+/// Returns whether to close the window, and the clicked update button.
+fn about_panel(
+    ctx: &egui::Context,
+    language: &str,
+    updater: &Updater,
+    glass: f32,
+) -> (bool, Option<UpdateAction>) {
+    let mut action = None;
     let mut close = false;
     egui::CentralPanel::default()
         .frame(
@@ -2151,8 +2245,14 @@ fn about_panel(ctx: &egui::Context, language: &str, glass: f32) -> bool {
                     .color(flyout_palette::SECONDARY()),
                 );
             });
+            ui.add_space(16.0);
+            let line = settings_row(ui, 1.0);
+            ui.painter()
+                .rect_filled(line, 0.0, flyout_palette::DIVIDER());
+            ui.add_space(8.0);
+            action = update_section(ui, updater, language);
         });
-    close
+    (close, action)
 }
 
 fn settings_viewport_id() -> egui::ViewportId {
@@ -2220,6 +2320,8 @@ struct AppPaths {
     /// has its own beside it.
     cache: PathBuf,
     log: PathBuf,
+    /// Downloads of new versions.
+    updates: PathBuf,
 }
 
 fn app_paths() -> AppPaths {
@@ -2237,6 +2339,7 @@ fn app_paths() -> AppPaths {
     let settings = app_dir.join("settings.toml");
     let cache = app_dir.join("cache").join("weather.json");
     let log = app_dir.join("weatherwidget.log");
+    let updates = app_dir.join("updates");
 
     // Copilot's first version stored both files beside the executable. Migrate
     // them once so an existing city/cache is not lost when the app moves out
@@ -2248,6 +2351,7 @@ fn app_paths() -> AppPaths {
         settings,
         cache,
         log,
+        updates,
     }
 }
 
@@ -3196,6 +3300,10 @@ enum AppCommand {
     Refresh,
     OpenSettings,
     OpenAbout,
+    /// Chosen in the tray menu: shows About, which has the result.
+    CheckUpdates,
+    /// A button of the update area in About.
+    Update(UpdateAction),
     /// Chosen in the city dropdown.
     SelectCity(SavedCity),
     CloseCityMenu,
@@ -6265,6 +6373,18 @@ fn menu_beside_popup(
         .copied()
 }
 
+/// Results of the update worker threads.
+enum UpdateEvent {
+    Checked(
+        u64,
+        std::result::Result<Option<update::Update>, UpdateError>,
+    ),
+    Downloaded(u64, std::result::Result<update::Staged, UpdateError>),
+    /// The new version runs and waits for this process to exit, or did not
+    /// start and the old one is in place again.
+    Replaced(std::result::Result<(), UpdateError>),
+}
+
 struct App {
     settings: Settings,
     settings_path: PathBuf,
@@ -6274,6 +6394,14 @@ struct App {
     log_path: PathBuf,
     snapshot: Option<WeatherSnapshot>,
     last_error: Option<String>,
+    updates_folder: PathBuf,
+    updater: Arc<Mutex<Updater>>,
+    update_tx: Sender<UpdateEvent>,
+    update_rx: Receiver<UpdateEvent>,
+    started: Instant,
+    /// The weather was loaded since the start, so the network works.
+    online: bool,
+    update_cleanup_started: bool,
     refresh_rx: Receiver<(u64, Result<WeatherSnapshot>, Option<String>)>,
     refresh_tx: Sender<(u64, Result<WeatherSnapshot>, Option<String>)>,
     refresh_generation: u64,
@@ -6367,6 +6495,7 @@ impl App {
         let (settings_action_tx, settings_action_rx) = mpsc::channel();
         let (settings_event_tx, settings_event_rx) = mpsc::channel();
         let (names_tx, names_rx) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
         let shared = Arc::new(SharedState::default());
         let settings_editor = Arc::new(Mutex::new(SettingsEditor::default()));
         let taskbar_light_theme = taskbar_uses_light_theme().unwrap_or(false);
@@ -6428,6 +6557,13 @@ impl App {
             log_path: paths.log,
             snapshot,
             last_error: None,
+            updates_folder: paths.updates,
+            updater: Arc::default(),
+            update_tx,
+            update_rx,
+            started: Instant::now(),
+            online: false,
+            update_cleanup_started: false,
             refresh_rx,
             refresh_tx,
             refresh_generation: 0,
@@ -6846,6 +6982,14 @@ impl App {
                 }
                 AppCommand::OpenSettings => self.open_settings(ctx),
                 AppCommand::OpenAbout => self.open_about(ctx),
+                AppCommand::CheckUpdates => {
+                    self.open_about(ctx);
+                    // A version already found is shown as it is.
+                    if self.updater().waiting().is_none() {
+                        self.check_for_updates(true);
+                    }
+                }
+                AppCommand::Update(action) => self.update_action(ctx, action),
                 AppCommand::SelectCity(city) => {
                     self.close_city_menu(ctx);
                     self.select_city(ctx, &city);
@@ -7897,6 +8041,168 @@ impl App {
         );
     }
 
+    fn updater(&self) -> std::sync::MutexGuard<'_, Updater> {
+        self.updater
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Run `work` on its own thread and hand its result to
+    /// `process_update_events`.
+    fn update_worker(&self, work: impl FnOnce() -> UpdateEvent + Send + 'static) {
+        let tx = self.update_tx.clone();
+        let ctx = HOST_BACKDROP_CONTEXT.get().cloned();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+            // Only the root may be named from another thread, see
+            // `note_glass_change`.
+            if let Some(ctx) = ctx {
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+            wake_app_window();
+        });
+    }
+
+    fn check_for_updates(&mut self, manual: bool) {
+        let request = self.updater().begin_check(manual);
+        if let Some(generation) = request {
+            append_log(
+                &self.log_path,
+                if manual {
+                    "update: checking, asked by the user"
+                } else {
+                    "update: automatic check"
+                },
+            );
+            self.update_worker(move || UpdateEvent::Checked(generation, update::check()));
+        }
+    }
+
+    /// A click on an update button, in About or in the weather window.
+    fn update_action(&mut self, ctx: &egui::Context, action: UpdateAction) {
+        // Also drops clicks on buttons that are no longer there.
+        let accepted = {
+            let updater = self.updater();
+            !updater.settling() && updater.actions().contains(&action)
+        };
+        if !accepted {
+            return;
+        }
+        match action {
+            UpdateAction::Check => self.check_for_updates(true),
+            UpdateAction::Install => {
+                let request = self.updater().begin_download();
+                let exe = env::current_exe();
+                if let Some((generation, offer, progress)) = request {
+                    append_log(
+                        &self.log_path,
+                        &format!("update: downloading {}", offer.version),
+                    );
+                    let updates = self.updates_folder.clone();
+                    self.update_worker(move || {
+                        let result = exe
+                            .map_err(|error| UpdateError::Install(error.to_string()))
+                            .and_then(|exe| update::download(&offer, &updates, &exe, &progress));
+                        UpdateEvent::Downloaded(generation, result)
+                    });
+                    // Progress, and the way to cancel, are shown there.
+                    if !self.about_open.load(Ordering::SeqCst) {
+                        self.open_about(ctx);
+                    }
+                }
+            }
+            UpdateAction::Cancel => {
+                append_log(&self.log_path, "update: cancelled");
+                self.updater().cancel();
+            }
+            UpdateAction::Restart => {
+                let staged = self.updater().begin_restart();
+                let exe = env::current_exe();
+                if let Some(staged) = staged {
+                    append_log(
+                        &self.log_path,
+                        &format!("update: installing {}", staged.version),
+                    );
+                    let updates = self.updates_folder.clone();
+                    self.update_worker(move || {
+                        UpdateEvent::Replaced(
+                            exe.map_err(|error| UpdateError::Install(error.to_string()))
+                                .and_then(|exe| update::install_and_start(&staged, &exe, &updates)),
+                        )
+                    });
+                }
+            }
+            UpdateAction::Later => {
+                self.updater().remind_later();
+                self.about_open.store(false, Ordering::SeqCst);
+            }
+            UpdateAction::ViewRelease => update::open_page(self.updater().release_page()),
+        }
+        ctx.request_repaint();
+        ctx.request_repaint_of(about_viewport_id());
+    }
+
+    fn process_update_events(&mut self, ctx: &egui::Context) {
+        while let Ok(event) = self.update_rx.try_recv() {
+            match event {
+                UpdateEvent::Checked(generation, result) => {
+                    append_log(
+                        &self.log_path,
+                        &match &result {
+                            Ok(Some(offer)) => format!("update: {} is available", offer.version),
+                            Ok(None) => format!("update: {} is current", update::CURRENT_VERSION),
+                            Err(error) => format!("update: check failed: {error}"),
+                        },
+                    );
+                    self.updater().checked(generation, result);
+                }
+                UpdateEvent::Downloaded(generation, result) => {
+                    append_log(
+                        &self.log_path,
+                        &match &result {
+                            Ok(staged) => format!("update: {} verified and ready", staged.version),
+                            Err(error) => format!("update: not downloaded: {error}"),
+                        },
+                    );
+                    self.updater().downloaded(generation, result);
+                }
+                UpdateEvent::Replaced(Ok(())) => {
+                    append_log(&self.log_path, "update: new version started; exiting");
+                    remove_tray_icon();
+                    std::process::exit(0);
+                }
+                UpdateEvent::Replaced(Err(error)) => {
+                    append_log(&self.log_path, &format!("update: not installed: {error}"));
+                    self.updater().restart_failed(error);
+                }
+            }
+            ctx.request_repaint_of(about_viewport_id());
+        }
+
+        let uptime = self.started.elapsed();
+        let due = self
+            .updater()
+            .auto_check_due(Instant::now(), uptime, self.online);
+        if due {
+            self.check_for_updates(false);
+        }
+        // This version draws its windows and has survived a few seconds, so
+        // the one it replaced is no longer needed.
+        if !self.update_cleanup_started && uptime >= Duration::from_secs(5) {
+            self.update_cleanup_started = true;
+            let updates = self.updates_folder.clone();
+            let log_path = self.log_path.clone();
+            std::thread::spawn(move || {
+                let result = env::current_exe().ok().and_then(|exe| {
+                    update::finish_update(&updates, &exe, update::Version::current())
+                });
+                if let Some(message) = result {
+                    append_log(&log_path, &message);
+                }
+            });
+        }
+    }
+
     fn open_about(&mut self, ctx: &egui::Context) {
         self.close_city_menu(ctx);
         if self.about_position.is_none() {
@@ -7952,6 +8258,8 @@ impl App {
         let about_open = Arc::clone(&self.about_open);
         let parent_ctx = ctx.clone();
         let language = self.settings.language.clone();
+        let updater = Arc::clone(&self.updater);
+        let command_tx = self.command_tx.clone();
         ctx.show_viewport_deferred(about_viewport_id(), viewport, move |about_ctx, _| {
             let close = about_ctx.input(|input| {
                 input.viewport().close_requested() || input.key_pressed(egui::Key::Escape)
@@ -7972,7 +8280,21 @@ impl App {
                 22.0,
             );
             let glass = glass_level(about_ctx, GlassSurface::About);
-            if about_panel(about_ctx, &language, glass) {
+            let (close, action) = {
+                let updater = updater
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if updater.download_share().is_some() {
+                    about_ctx.request_repaint_after(Duration::from_millis(100));
+                }
+                about_panel(about_ctx, &language, &updater, glass)
+            };
+            if let Some(action) = action {
+                let _ = command_tx.send(AppCommand::Update(action));
+                about_ctx.request_repaint_of(egui::ViewportId::ROOT);
+                wake_app_window();
+            }
+            if close {
                 about_open.store(false, Ordering::SeqCst);
                 about_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 parent_ctx.request_repaint();
@@ -8050,6 +8372,7 @@ impl App {
         let parent_ctx = ctx.clone();
         let menu_log_path = self.log_path.clone();
         let menu_language = self.settings.language.clone();
+        let update_label = update_menu_label(&self.updater(), &menu_language);
 
         ctx.show_viewport_deferred(
             context_menu_viewport_id(),
@@ -8167,6 +8490,12 @@ impl App {
                             selected = Some(AppCommand::OpenSettings);
                         }
                         if ui
+                            .add_sized(item_size, egui::Button::new(update_label.as_str()))
+                            .clicked()
+                        {
+                            selected = Some(AppCommand::CheckUpdates);
+                        }
+                        if ui
                             .add_sized(
                                 item_size,
                                 egui::Button::new(tr(&menu_language, "Giới thiệu...", "About...")),
@@ -8215,7 +8544,10 @@ impl App {
                     }
                     close_menu("item selected");
                 } else if let Some(command) = selected {
-                    if matches!(command, AppCommand::OpenSettings | AppCommand::OpenAbout) {
+                    if matches!(
+                        command,
+                        AppCommand::OpenSettings | AppCommand::OpenAbout | AppCommand::CheckUpdates
+                    ) {
                         park_foreground();
                     }
                     let _ = command_tx.send(command);
@@ -8238,6 +8570,7 @@ impl App {
 
                     match result {
                         Ok(snapshot) => {
+                            self.online = true;
                             self.snapshot = Some(snapshot);
                             self.last_error = None;
                             self.status_message = match cache_error {
@@ -8353,6 +8686,7 @@ impl eframe::App for App {
         self.sync_appearance(ctx);
         self.process_place_names(ctx);
         self.process_refresh(ctx);
+        self.process_update_events(ctx);
 
         if ctx.input(|input| input.viewport().close_requested()) {
             // Alt+F4 / a close request hides the flyout instead of quitting
@@ -8441,6 +8775,7 @@ impl eframe::App for App {
             footer: self.footer_text(),
             failed: self.last_error.is_some(),
             cities_open: self.city_menu.is_some(),
+            update: self.updater().reminder(),
             now: chrono::Utc::now(),
         };
         let actions = egui::CentralPanel::default()
@@ -8470,6 +8805,9 @@ impl eframe::App for App {
         }
         if actions.toggle_cities {
             self.toggle_city_menu(ctx);
+        }
+        if let Some(action) = actions.update {
+            self.update_action(ctx, action);
         }
         if actions.drag {
             begin_main_drag();
@@ -8508,6 +8846,7 @@ struct PanelActions {
     toggle_cities: bool,
     /// The left button went down anywhere else.
     pressed_beside_city: bool,
+    update: Option<UpdateAction>,
 }
 
 struct WeatherPanel<'a> {
@@ -8518,6 +8857,8 @@ struct WeatherPanel<'a> {
     /// The last update did not work.
     failed: bool,
     cities_open: bool,
+    /// A new version to offer, and whether it is already downloaded.
+    update: Option<(update::Version, bool)>,
     now: chrono::DateTime<chrono::Utc>,
 }
 
@@ -8913,9 +9254,18 @@ fn weather_panel(ui: &mut egui::Ui, panel: &WeatherPanel<'_>, glass: f32) -> Pan
         }
     }
 
+    // A new version takes the place of the "last updated" line.
+    if let Some((version, ready)) = panel.update {
+        controls.push(layout.footer);
+        actions.update = update_banner(ui, layout.footer, version, ready, language);
+    }
     let footer = single_line(
         ui.painter(),
-        &panel.footer,
+        if panel.update.is_none() {
+            &panel.footer
+        } else {
+            ""
+        },
         11.5,
         flyout_palette::MUTED(),
         layout.footer.width(),
@@ -8945,6 +9295,62 @@ fn weather_panel(ui: &mut egui::Ui, panel: &WeatherPanel<'_>, glass: f32) -> Pan
     });
     actions.pressed_beside_city = pressed.is_some_and(|point| !city_area.contains(point));
     actions
+}
+
+/// "Version 1.2.3 is available" and its buttons, centred in the footer.
+fn update_banner(
+    ui: &mut egui::Ui,
+    footer: egui::Rect,
+    version: update::Version,
+    ready: bool,
+    language: &str,
+) -> Option<UpdateAction> {
+    let (text, actions): (_, &[UpdateAction]) = if ready {
+        (
+            tr(language, "Đã tải xong bản", "Downloaded: version"),
+            &[UpdateAction::Restart, UpdateAction::Later],
+        )
+    } else {
+        (
+            tr(language, "Có bản mới", "New version"),
+            &[
+                UpdateAction::Install,
+                UpdateAction::Later,
+                UpdateAction::ViewRelease,
+            ],
+        )
+    };
+    let text = single_line(
+        ui.painter(),
+        &format!("{text} {version}"),
+        12.5,
+        flyout_palette::PRIMARY(),
+        footer.width() * 0.4,
+    );
+    let buttons = egui::vec2(120.0 * actions.len() as f32, 22.0);
+    let width = text.size().x + 14.0 + buttons.x;
+    let left = footer.center().x - width / 2.0;
+    ui.painter().galley(
+        egui::pos2(left, footer.center().y - text.size().y / 2.0),
+        text,
+        flyout_palette::PRIMARY(),
+    );
+    let area = egui::Rect::from_min_size(
+        egui::pos2(
+            left + width - buttons.x,
+            footer.center().y - buttons.y / 2.0,
+        ),
+        buttons,
+    );
+    ui.scope(|ui| {
+        ui.style_mut()
+            .text_styles
+            .insert(egui::TextStyle::Button, egui::FontId::proportional(12.5));
+        ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
+        ui.spacing_mut().interact_size.y = buttons.y;
+        update_buttons(ui, area, actions, language)
+    })
+    .inner
 }
 
 fn paint_current_weather(
@@ -9317,17 +9723,33 @@ fn set_startup(enable: bool) -> Result<()> {
     }
 }
 
-fn acquire_instance_lock() -> bool {
-    unsafe {
-        use windows_sys::Win32::{
-            Foundation::{GetLastError, ERROR_ALREADY_EXISTS},
-            System::Threading::CreateMutexA,
-        };
+/// Take the single-instance lock. After an update the old version gets
+/// `patience` to let go of it; a normal start does not wait.
+fn acquire_instance_lock(patience: Duration) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS},
+        System::Threading::CreateMutexA,
+    };
 
-        let name = b"Local\\WeatherWidget.SingleInstance\0";
-        let handle = CreateMutexA(std::ptr::null(), 1, name.as_ptr());
-        // Intentionally keep the handle open for the process lifetime.
-        !handle.is_null() && GetLastError() != ERROR_ALREADY_EXISTS
+    let name = b"Local\\WeatherWidget.SingleInstance\0";
+    let started = Instant::now();
+    loop {
+        unsafe {
+            let handle = CreateMutexA(std::ptr::null(), 1, name.as_ptr());
+            if handle.is_null() {
+                return false;
+            }
+            if GetLastError() != ERROR_ALREADY_EXISTS {
+                // Intentionally keep the handle open for the process lifetime.
+                return true;
+            }
+            // This handle alone would keep the name in use.
+            CloseHandle(handle);
+        }
+        if started.elapsed() >= patience {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -9341,7 +9763,15 @@ fn main() -> eframe::Result {
     std::env::set_var("WGPU_BACKEND", "dx12");
     std::env::set_var("WGPU_DX12_PRESENTATION_SYSTEM", "Visual");
 
-    if !acquire_instance_lock() {
+    let old_version = update::handoff_from(env::args().skip(1));
+    let patience = match old_version {
+        Some(pid) => {
+            update::take_over(pid);
+            Duration::from_secs(10)
+        }
+        None => Duration::ZERO,
+    };
+    if !acquire_instance_lock(patience) {
         return Ok(());
     }
 
@@ -9704,6 +10134,7 @@ mod tests {
                         footer: "Cập nhật 2026-12-25 20:20 • Open-Meteo".into(),
                         failed: false,
                         cities_open: false,
+                        update: None,
                         now: snapshot.updated_at,
                     };
                     let ctx = lato_context(scale);
@@ -9772,6 +10203,7 @@ mod tests {
                     footer: "Không tải được thời tiết: lỗi kết nối ".repeat(8),
                     failed: false,
                     cities_open: false,
+                    update: None,
                     now: chrono::Utc::now(),
                 };
                 run_panel(&ctx, size, &panel, Vec::new());
@@ -9799,6 +10231,7 @@ mod tests {
             footer: String::new(),
             failed: false,
             cities_open: false,
+            update: None,
             now: snapshot.updated_at,
         };
         let size = egui::vec2(840.0, 480.0);
@@ -9848,6 +10281,7 @@ mod tests {
                     footer: String::new(),
                     failed: false,
                     cities_open: false,
+                    update: None,
                     now: snapshot.updated_at,
                 };
                 let size = egui::vec2(840.0, 480.0);
@@ -9942,6 +10376,7 @@ mod tests {
             footer: String::new(),
             failed: false,
             cities_open: false,
+            update: None,
             now: snapshot.updated_at,
         };
         let size = egui::vec2(840.0, 480.0);
@@ -10583,7 +11018,7 @@ longitude = 10.0
             assert!(rows.iter().any(|(text, ..)| text.contains("số 39")));
             let clip = rows[0].2;
             assert!(clip.height() <= SETTINGS_RESULTS_HEIGHT + 8.0, "{clip:?}");
-            assert_eq!(settings_pills(&output.shapes).len(), 8);
+            assert_eq!(settings_pills(&output.shapes).len(), 11);
         }
     }
 
@@ -10810,6 +11245,154 @@ longitude = 10.0
         let mut state = PopupWithMenu::default();
         assert!(state.right_click(false));
         assert!(!state.popup_open(true));
+    }
+
+    /// All states of the update area, with the longest texts.
+    fn update_states() -> Vec<Updater> {
+        let mut states: Vec<_> = update::tests::updaters_in_every_phase();
+        for error in update::tests::every_error() {
+            let mut updater = Updater::default();
+            updater.restart_failed(error);
+            states.push(updater);
+        }
+        states
+    }
+
+    #[test]
+    fn about_shows_every_update_state_in_full() {
+        for scale in [1.0_f32, 1.25, 1.5] {
+            for language in ["vi", "en"] {
+                for updater in update_states() {
+                    let ctx = lato_context(scale);
+                    let size = egui::vec2(ABOUT_WIDTH, ABOUT_HEIGHT);
+                    let pass = |events| {
+                        let input = egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                            events,
+                            ..Default::default()
+                        };
+                        let mut result = (false, None);
+                        let output = ctx.run(input, |ctx| {
+                            result = about_panel(ctx, language, &updater, 1.0);
+                        });
+                        (output, result)
+                    };
+                    pass(Vec::new());
+                    let (output, _) = pass(Vec::new());
+                    let card = egui::Rect::from_min_size(egui::Pos2::ZERO, size)
+                        .shrink(ABOUT_INSET + 12.0);
+                    let texts = panel_texts(&output);
+                    let status = updater.status(language);
+                    assert!(
+                        status.is_empty() || texts.iter().any(|(text, ..)| *text == status),
+                        "{status}"
+                    );
+                    for (index, (text, rect, _)) in texts.iter().enumerate() {
+                        assert!(card.contains_rect(*rect), "{language}: '{text}' {rect:?}");
+                        for (other, other_rect, _) in &texts[index + 1..] {
+                            let overlap = rect.intersect(*other_rect);
+                            assert!(
+                                !(overlap.width() > 1.0 && overlap.height() > 1.0),
+                                "'{text}' over '{other}'"
+                            );
+                        }
+                    }
+                    // `layout_job` shortens a status that needs a third line.
+                    for clipped in &output.shapes {
+                        if let egui::Shape::Text(text) = &clipped.shape {
+                            assert!(!text.galley.elided, "'{}'", text.galley.text());
+                        }
+                    }
+                    let pills = settings_pills(&output.shapes);
+                    assert_eq!(pills.len(), updater.actions().len());
+                    for (pill, action) in pills.iter().zip(updater.actions()) {
+                        assert!(card.contains_rect(*pill), "{pill:?}");
+                        let label = action.label(language);
+                        let (_, text, _) = texts.iter().find(|(text, ..)| text == label).unwrap();
+                        assert!(pill.shrink2(egui::vec2(6.0, 0.0)).contains_rect(*text));
+                        let mut clicked = None;
+                        for event in click_events(pill.center()) {
+                            let (_, (close, action)) = pass(vec![event]);
+                            assert!(!close);
+                            clicked = clicked.or(action);
+                        }
+                        assert_eq!(clicked, Some(*action));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn update_banner_fits_the_footer_and_does_not_drag_the_window() {
+        let snapshot = panel_snapshot(false);
+        let version = update::Version::parse("10.20.30").unwrap();
+        for language in ["vi", "en"] {
+            for ready in [false, true] {
+                let settings = Settings {
+                    city: "Hanoi".into(),
+                    language: language.into(),
+                    ..Settings::default()
+                };
+                let panel = WeatherPanel {
+                    settings: &settings,
+                    snapshot: Some(&snapshot),
+                    location: "Hà Nội".into(),
+                    footer: "Cập nhật lúc nãy".into(),
+                    failed: false,
+                    cities_open: false,
+                    update: Some((version, ready)),
+                    now: snapshot.updated_at,
+                };
+                let size = egui::vec2(840.0, 480.0);
+                let ctx = lato_context(1.25);
+                run_panel(&ctx, size, &panel, Vec::new());
+                let output = run_panel(&ctx, size, &panel, Vec::new());
+                let footer = panel_layout(egui::Rect::from_min_size(egui::Pos2::ZERO, size)).footer;
+                let texts: Vec<_> = panel_texts(&output)
+                    .into_iter()
+                    .filter(|(_, rect, _)| footer.contains(rect.center()))
+                    .collect();
+                assert!(texts[0].0.contains("10.20.30"), "{texts:?}");
+                let wanted: &[UpdateAction] = if ready {
+                    &[UpdateAction::Restart, UpdateAction::Later]
+                } else {
+                    &[
+                        UpdateAction::Install,
+                        UpdateAction::Later,
+                        UpdateAction::ViewRelease,
+                    ]
+                };
+                assert_eq!(texts.len(), wanted.len() + 1);
+                for pair in texts.windows(2) {
+                    assert!(pair[0].1.right() + 4.0 < pair[1].1.left(), "{pair:?}");
+                }
+                for (action, (label, rect, _)) in wanted.iter().zip(&texts[1..]) {
+                    assert_eq!(label, action.label(language));
+                    assert!(footer.contains_rect(*rect));
+                    let mut seen = PanelActions::default();
+                    for event in click_events(rect.center()) {
+                        let input = egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                            events: vec![event],
+                            ..Default::default()
+                        };
+                        let _ = ctx.run(input, |ctx| {
+                            egui::CentralPanel::default().frame(egui::Frame::NONE).show(
+                                ctx,
+                                |ui| {
+                                    apply_liquid_glass_visuals(ui);
+                                    let actions = weather_panel(ui, &panel, 1.0);
+                                    seen.drag |= actions.drag;
+                                    seen.update = seen.update.or(actions.update);
+                                },
+                            );
+                        });
+                    }
+                    assert_eq!((seen.update, seen.drag), (Some(*action), false));
+                }
+            }
+        }
     }
 
     #[test]
@@ -11502,6 +12085,7 @@ longitude = 10.0
                     footer: String::new(),
                     failed: false,
                     cities_open: false,
+                    update: None,
                     now: chrono::Utc::now(),
                 };
                 let size = egui::vec2(840.0, 480.0);
@@ -11608,6 +12192,7 @@ longitude = 10.0
                 footer: "Cập nhật".into(),
                 failed: false,
                 cities_open: false,
+                update: None,
                 now: chrono::Utc::now(),
             };
             let press = |point: egui::Pos2| {
@@ -11678,6 +12263,7 @@ longitude = 10.0
             footer: String::new(),
             failed: false,
             cities_open: false,
+            update: None,
             now: snapshot.updated_at,
         };
         let size = egui::vec2(840.0, 480.0);
@@ -11784,12 +12370,13 @@ longitude = 10.0
         let clicked = click(&mut editor, circles[0].center());
         // Still open, and the frame of the click has all of its content.
         assert!(editor.open && editor.closing.is_some());
-        assert_eq!(settings_pills(&clicked).len(), 8);
+        assert_eq!(settings_pills(&clicked).len(), 11);
         assert_eq!(settings_pills(&clicked), settings_pills(&shapes));
 
         // More clicks, also on Save, neither restart the fade nor act.
         let since = editor.closing;
-        let save = settings_pills(&shapes)[7].center();
+        // Save is the last one, see `settings_rows_are_balanced_and_do_not_jump`.
+        let save = settings_pills(&shapes)[10].center();
         for point in [circles[0].center(), save, circles[0].center()] {
             click(&mut editor, point);
         }
@@ -12139,7 +12726,6 @@ longitude = 10.0
         // alpha. The card itself is smoked neutral grey, so its channels
         // are equal to each other but below alpha.
         for color in [
-            flyout_palette::CARD_STROKE(),
             flyout_palette::DIVIDER(),
             flyout_palette::CONTROL(),
             flyout_palette::CONTROL_HOVER(),
@@ -12150,6 +12736,11 @@ longitude = 10.0
             assert_eq!(color.g(), color.a());
             assert_eq!(color.b(), color.a());
         }
+        // The rim follows the Windows accent. Without one it is a neutral
+        // light grey, a little translucent.
+        let rim = flyout_palette::CARD_STROKE();
+        assert!(rim.r() == rim.g() && rim.g() == rim.b());
+        assert!(rim.r() >= 200 && rim.r() <= rim.a());
         assert_eq!(flyout_palette::CARD().r(), flyout_palette::CARD().g());
         assert_eq!(flyout_palette::CARD().g(), flyout_palette::CARD().b());
         assert_eq!(flyout_palette::CARD().a(), 255);
