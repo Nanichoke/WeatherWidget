@@ -8227,6 +8227,26 @@ impl App {
         ctx.request_repaint();
     }
 
+    /// Close Settings and About together with the weather window. Settings
+    /// closes as with its own button: unsaved changes are dropped.
+    fn close_side_windows(&mut self, ctx: &egui::Context) {
+        {
+            let mut editor = self
+                .settings_editor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if editor.open && editor.closing.is_none() {
+                editor.begin_close();
+                self.settings_focus_pending = None;
+                ctx.request_repaint_of(settings_viewport_id());
+            }
+        }
+        if self.about_open.swap(false, Ordering::SeqCst) {
+            self.about_focus_pending = false;
+            ctx.send_viewport_cmd_to(about_viewport_id(), egui::ViewportCommand::Visible(false));
+        }
+    }
+
     fn show_about_window(&mut self, ctx: &egui::Context) {
         if !self.about_open.load(Ordering::SeqCst) {
             ctx.send_viewport_cmd_to(about_viewport_id(), egui::ViewportCommand::Visible(false));
@@ -8694,6 +8714,7 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if self.visible {
                 append_log(&self.log_path, "widget close request; hiding flyout");
+                self.close_side_windows(ctx);
                 self.set_window_visible(ctx, false);
             } else {
                 append_log(&self.log_path, "host close request ignored");
@@ -8813,8 +8834,9 @@ impl eframe::App for App {
             begin_main_drag();
         }
         if actions.minimize || actions.close {
-            // Only this window: the tray icon and an open Settings stay. Both
-            // buttons hide it to the tray, together with its taskbar button.
+            // Both buttons hide the window to the tray, together with its
+            // taskbar button. Closing also takes Settings and About along;
+            // minimizing leaves them open.
             append_log(
                 &self.log_path,
                 if actions.close {
@@ -8823,6 +8845,9 @@ impl eframe::App for App {
                     "weather window minimize button; hiding to tray"
                 },
             );
+            if actions.close {
+                self.close_side_windows(ctx);
+            }
             self.set_window_visible(ctx, false);
             self.sync_glass_backdrops(ctx);
         }
