@@ -14,6 +14,9 @@ data comes from [Open-Meteo](https://open-meteo.com/); no API key is required.
 
 ![WeatherWidget in light theme](docs/images/weatherwidget-light.png)
 
+<img width="596" height="280" alt="image" src="https://github.com/user-attachments/assets/cc6431d6-140e-4e29-950f-d750096a1506" />
+
+
 ## Download
 
 Download the latest portable Windows build from the [Releases page](https://github.com/Nanichoke/WeatherWidget/releases).
@@ -104,97 +107,3 @@ WeatherWidget is released under the [MIT licence](LICENSE). The bundled Lato
 font is distributed under the SIL Open Font License; see
 [`assets/OFL.txt`](assets/OFL.txt).
 
----
-
-# WeatherWidget (Tiếng Việt)
-
-WeatherWidget là ứng dụng thời tiết gọn nhẹ cho Windows, được viết bằng Rust.
-Ứng dụng hiển thị nhiệt độ hiện tại ở khay hệ thống, hiện cột nhiệt độ theo
-giờ khi di chuột vào biểu tượng, và mở bảng dự báo ngang gồm thời tiết hiện
-tại, dự báo theo giờ và theo ngày. Dữ liệu thời tiết lấy từ
-[Open-Meteo](https://open-meteo.com/), không cần API key.
-
-## Tính năng
-
-- Nhiệt độ hiện tại trong khay hệ thống Windows.
-- Popup khi di chuột với các cột nhiệt độ theo giờ, đổi màu theo nhiệt độ.
-  Giữ chuột trái trên biểu tượng khoảng nửa giây để popup ở lại; bấm ra ngoài
-  hoặc nhấn Esc để đóng.
-- Bảng chính ngang gồm thời tiết hiện tại, dự báo theo giờ, dự báo 10 ngày
-  (lăn chuột hoặc kéo ngang để xem các ngày cuối), nhiệt độ cảm nhận, gió, chỉ số UV và độ ẩm.
-- Lưu nhiều thành phố và chuyển nhanh bằng tên thành phố hoặc dấu mũi tên.
-- Tìm thành phố và tùy chọn xác định vị trí Windows một lần.
-- Giao diện tiếng Việt và tiếng Anh.
-- Độ C và độ F.
-- Giao diện Sáng, Tối và Theo Windows; viền bo góc bên ngoài theo màu accent
-  của Windows.
-- Bề mặt liquid glass mờ dùng hiệu ứng blur của Windows, có giao diện dự
-  phòng dễ đọc nếu không tạo được backdrop.
-- Hành vi cửa sổ Windows bình thường: bấm sang ứng dụng khác thì
-  WeatherWidget bị đẩy ra sau nhưng không tự đóng; bấm biểu tượng trên
-  taskbar hoặc khay hệ thống để đưa ứng dụng quay lại.
-- Bộ nhớ đệm ngoại tuyến riêng cho từng thành phố, tự làm mới và tùy chọn
-  khởi động cùng Windows.
-- Cửa sổ Giới thiệu trong menu chuột phải của biểu tượng khay hệ thống.
-- Kiểm tra bản mới và cập nhật từ GitHub Releases, có đối chiếu checksum.
-
-## Biên dịch
-
-Yêu cầu Windows và Rust toolchain.
-
-```powershell
-cargo build --release
-.\target\release\weather_widget.exe
-```
-
-Trước khi biên dịch lại, hãy thoát WeatherWidget đang chạy từ menu chuột phải
-của biểu tượng khay hệ thống. Windows không thể thay thế file exe đang chạy.
-
-## Sử dụng lần đầu và cài đặt
-
-Ở lần chạy đầu tiên, bấm chuột phải vào biểu tượng khay hệ thống và chọn
-**Cài đặt...** để thêm thành phố hoặc dùng vị trí hiện tại. Cài đặt, bộ nhớ
-đệm và nhật ký được lưu tại:
-
-```text
-%APPDATA%\WeatherWidget\
-```
-
-Bản cài mới không tự giả định thành phố. Vị trí chỉ được yêu cầu khi bạn bấm
-**Dùng vị trí của tôi**; WeatherWidget không theo dõi vị trí liên tục. Khi
-dùng nút này, tọa độ được gửi tới OpenStreetMap Nominatim để tìm tên thành
-phố. Yêu cầu thời tiết gửi tọa độ đã lưu tới Open-Meteo.
-
-Xem [`settings.example.toml`](settings.example.toml) để biết các tùy chọn.
-Ứng dụng tự tải lại cài đặt trong lúc đang chạy.
-
-## Cập nhật
-
-Từ bản 0.1.2, WeatherWidget có thể tự cập nhật. Bản 0.1.1 chưa có tính năng
-này nên cần thay file bằng tay một lần.
-
-- **Kiểm tra:** ứng dụng tìm bản mới trên kho GitHub này không lâu sau khi khởi
-  động, sau đó tối đa 24 giờ một lần. Nếu không có bản mới hoặc không kết nối
-  được GitHub, ứng dụng không làm phiền bạn. Muốn tự kiểm tra, bấm chuột phải
-  vào biểu tượng khay hệ thống và chọn **Kiểm tra cập nhật**, hoặc dùng nút
-  trong cửa sổ **Giới thiệu**.
-- **Bạn quyết định:** ứng dụng chỉ tải và cài khi bạn bấm **Cập nhật ngay**.
-  Tải xong, nút **Khởi động lại** sẽ cài bản mới và mở lại ứng dụng.
-  **Để sau** ẩn thông báo trên bảng thời tiết cho đến lần khởi động sau, còn
-  **Xem bản phát hành** mở trang tải trên GitHub.
-- **Checksum:** file tải về phải khớp mã SHA256 công bố cùng bản phát hành.
-  Không có mã khớp thì ứng dụng không cài.
-- **Thư mục ứng dụng:** chỉ `weather_widget.exe` trong thư mục đang chạy được
-  thay. Cài đặt và bộ nhớ đệm giữ nguyên. Thư mục này phải cho phép ghi; ứng
-  dụng không bao giờ xin quyền quản trị.
-- **Nếu không tự cập nhật được:** tải file ZIP từ
-  [trang phát hành](https://github.com/Nanichoke/WeatherWidget/releases), thoát
-  ứng dụng rồi thay `weather_widget.exe`.
-
-## Tác giả và giấy phép
-
-Tác giả: **Quoc (Nanichoke)** — <https://github.com/Nanichoke>
-
-WeatherWidget được phát hành theo [giấy phép MIT](LICENSE). Font Lato đi kèm
-được phân phối theo SIL Open Font License; xem
-[`assets/OFL.txt`](assets/OFL.txt).
