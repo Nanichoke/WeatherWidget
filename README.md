@@ -5,6 +5,11 @@ current temperature in the system tray, shows hourly columns on hover, and
 opens a horizontal forecast board with hourly and daily forecasts. Weather
 data comes from [Open-Meteo](https://open-meteo.com/); no API key is required.
 
+<img width="1121" height="625" alt="image" src="https://github.com/user-attachments/assets/24a87ad1-3be7-4588-94e2-fcb16656e763" />
+
+<img width="1118" height="632" alt="image" src="https://github.com/user-attachments/assets/f9bb0704-f906-4610-9e4a-a42c3c86e9e2" />
+
+
 ![WeatherWidget in dark theme](docs/images/weatherwidget-dark.png)
 
 ![WeatherWidget in light theme](docs/images/weatherwidget-light.png)
