@@ -1,6 +1,6 @@
 [package]
 name = "weather_widget"
-version = "0.1.3"
+version = "1.1.1"
 edition = "2021"
 authors = ["Quoc (Nanichoke)"]
 description = "A lightweight Windows weather tray app using Open-Meteo"

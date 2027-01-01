@@ -14,6 +14,10 @@ language = "vi"
 # "light", "dark", or "system" (follow the Windows app theme).
 # Older settings files without this line keep the dark theme.
 theme = "dark"
+# Main board: "circle" (a ring of five icons in a landscape) or "classic" (plain
+# columns). Files without this line, and those with a style of an older version
+# that is gone, get the circle.
+board_style = "circle"
 # Optional decimal-degree coordinates. Set both or leave both unset.
 # latitude = 0.0
 # longitude = 0.0

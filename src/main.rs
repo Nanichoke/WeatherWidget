@@ -1,12 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod board;
+mod motion;
 mod update;
 mod weather;
 
 use anyhow::{Context, Result};
+use board::Tool;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     env, fs,
     io::Write,
     os::windows::process::CommandExt,
@@ -25,27 +29,19 @@ use weather::WeatherSnapshot;
 const WINDOW_TITLE: &str = "WeatherWidget";
 const WINDOW_WIDTH: f32 = 840.0;
 const WINDOW_HEIGHT: f32 = 480.0;
-const SETTINGS_WIDTH: f32 = 420.0;
-// The window is as tall as its content. This is the height without search
-// results or a status line; settings_panel measures the exact value.
-const SETTINGS_COMPACT_HEIGHT: f32 = 501.0;
-// Room reserved below the opening position, so the window can grow for
-// results and messages without moving the controls under the pointer.
-const SETTINGS_OPEN_SLOT_HEIGHT: f32 = 674.0;
-// Search results and the saved cities take turns in the same place.
-const SETTINGS_RESULTS_HEIGHT: f32 = 155.0;
+/// The board cannot be made smaller by hand: the circle with an open panel and
+/// all texts still fit.
+const WINDOW_MIN_SIZE: (f64, f64) = (700.0, 420.0);
 const SETTINGS_CITY_GAP: f32 = 4.0;
 const SETTINGS_CHECK_HEIGHT: f32 = 22.0;
-// Transparent rim around the glass card inside the Settings and menu windows.
-const SETTINGS_INSET: f32 = 8.0;
+// Transparent rim around the glass card inside the menu window.
 const CONTEXT_MENU_INSET: f32 = 8.0;
-// From the window edge to the Settings controls, the same on all four sides.
-const SETTINGS_PADDING: f32 = 30.0;
 // Between two rows, and between a caption and its row.
 const SETTINGS_ROW_GAP: f32 = 14.0;
 const SETTINGS_CAPTION_GAP: f32 = 6.0;
+const SETTINGS_CAPTION_HEIGHT: f32 = 18.0;
 const SETTINGS_COLUMN_GAP: f32 = 8.0;
-// Visible gap between the main window and Settings or the menu beside it,
+// Visible gap between the main window and the menu beside it,
 // and the least distance to the edge of the work area.
 const BESIDE_GAP: f64 = 12.0;
 // Visible gap between the hover popup and the menu beside it.
@@ -65,9 +61,8 @@ const CITY_MENU_ROW_GAP: f32 = 2.0;
 /// Longer lists scroll. The last visible row is cut in half, so that it shows.
 const CITY_MENU_MAX_HEIGHT: f32 =
     CITY_MENU_PADDING * 2.0 + CITY_MENU_ROW_HEIGHT * 8.5 + CITY_MENU_ROW_GAP * 8.0;
-const SETTINGS_TITLE: &str = "WeatherWidget Settings";
 const CONTEXT_MENU_WIDTH: f32 = 224.0;
-const CONTEXT_MENU_HEIGHT: f32 = 250.0;
+const CONTEXT_MENU_HEIGHT: f32 = 208.0;
 const ABOUT_TITLE: &str = "WeatherWidget About";
 const ABOUT_WIDTH: f32 = 420.0;
 const ABOUT_HEIGHT: f32 = 470.0;
@@ -88,9 +83,6 @@ fn about_viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of(ABOUT_TITLE)
 }
 
-/// The first context-menu item mirrors left-clicking the tray icon. Its label
-/// follows the flyout state so choosing it never toggles unexpectedly:
-/// "Open weather" while closed and "Close weather" while open.
 fn is_vi(language: &str) -> bool {
     language.eq_ignore_ascii_case("vi")
 }
@@ -444,14 +436,6 @@ fn day_label(date: chrono::NaiveDate, language: &str) -> String {
     format!("{} {}", weekday_label(date, language), date.format(format))
 }
 
-fn weather_menu_label(flyout_open: bool, language: &str) -> &'static str {
-    if flyout_open {
-        tr(language, "Đóng thời tiết", "Close weather")
-    } else {
-        tr(language, "Mở thời tiết", "Open weather")
-    }
-}
-
 /// The menu item doubles as the badge of a version that is waiting.
 fn update_menu_label(updater: &Updater, language: &str) -> String {
     match updater.waiting() {
@@ -460,8 +444,54 @@ fn update_menu_label(updater: &Updater, language: &str) -> String {
     }
 }
 
-fn weather_menu_show(flyout_open: bool) -> bool {
-    !flyout_open
+/// An item of the tray icon's right-click menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuItem {
+    Refresh,
+    Settings,
+    CheckUpdates,
+    About,
+    Exit,
+}
+
+fn context_menu_frame() -> egui::Frame {
+    egui::Frame::NONE
+        .fill(egui::Color32::TRANSPARENT)
+        .inner_margin(egui::Margin::same(16))
+}
+
+fn context_menu_style(ui: &mut egui::Ui) {
+    ui.set_min_width(CONTEXT_MENU_WIDTH - 32.0);
+    ui.spacing_mut().item_spacing.y = 4.0;
+    ui.spacing_mut().button_padding = GLASS_BUTTON_PADDING.into();
+}
+
+/// The items of the menu from top to bottom; returns the one clicked. The
+/// board itself opens and closes with a left click on the tray icon.
+fn context_menu_items(ui: &mut egui::Ui, language: &str, update_label: &str) -> Option<MenuItem> {
+    let size = egui::vec2(ui.available_width(), GLASS_BUTTON_HEIGHT);
+    let mut clicked = None;
+    for (item, label) in [
+        (
+            MenuItem::Refresh,
+            tr(language, "Làm mới ngay", "Refresh now"),
+        ),
+        (
+            MenuItem::Settings,
+            tr(language, "Cài đặt...", "Settings..."),
+        ),
+        (MenuItem::CheckUpdates, update_label),
+        (MenuItem::About, tr(language, "Giới thiệu...", "About...")),
+        (MenuItem::Exit, tr(language, "Thoát", "Exit")),
+    ] {
+        if item == MenuItem::Exit {
+            ui.separator();
+        }
+        if ui.add_sized(size, egui::Button::new(label)).clicked() {
+            clicked = Some(item);
+        }
+    }
+    clicked
 }
 
 /// Latest physical left-button press captured by the low-level mouse hook.
@@ -627,6 +657,10 @@ struct Settings {
     /// dark appearance they had before themes existed.
     #[serde(default = "default_theme")]
     theme: String,
+    /// "circle" or "classic" main board, see `BoardStyle`. Old files have no
+    /// value and get the circle.
+    #[serde(default = "default_board_style")]
+    board_style: String,
     /// Last, because TOML tables must follow the plain values.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     cities: Vec<SavedCity>,
@@ -645,7 +679,7 @@ fn default_unit() -> String {
 }
 
 fn default_refresh() -> u64 {
-    30
+    60
 }
 
 fn default_language() -> String {
@@ -654,6 +688,44 @@ fn default_language() -> String {
 
 fn default_theme() -> String {
     "dark".into()
+}
+
+/// The main board. Settings keep it as a word, so that a file of another
+/// version always loads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoardStyle {
+    /// A ring of five icons in a landscape.
+    Circle,
+    Classic,
+}
+
+impl BoardStyle {
+    const ALL: [Self; 2] = [Self::Circle, Self::Classic];
+    /// Styles of older versions. Their files load, and get the circle.
+    const REMOVED: [&str; 2] = ["campsite", "anime"];
+
+    fn code(self) -> &'static str {
+        match self {
+            Self::Circle => "circle",
+            Self::Classic => "classic",
+        }
+    }
+
+    fn parse(code: &str) -> Option<Self> {
+        let code = code.trim().to_ascii_lowercase();
+        Self::ALL.into_iter().find(|style| style.code() == code)
+    }
+
+    fn label(self, language: &str) -> &'static str {
+        match self {
+            Self::Circle => tr(language, "Vòng tròn", "Circle"),
+            Self::Classic => tr(language, "Cổ điển", "Classic"),
+        }
+    }
+}
+
+fn default_board_style() -> String {
+    BoardStyle::Circle.code().into()
 }
 
 impl Default for Settings {
@@ -668,6 +740,7 @@ impl Default for Settings {
             refresh_minutes: default_refresh(),
             language: default_language(),
             theme: default_theme(),
+            board_style: default_board_style(),
             cities: Vec::new(),
         }
     }
@@ -775,6 +848,23 @@ impl Settings {
             _ => {
                 warnings.push(format!("theme '{theme}' is invalid, so dark is being used"));
                 default_theme()
+            }
+        };
+
+        self.board_style = match BoardStyle::parse(&self.board_style) {
+            Some(style) => style.code().into(),
+            None => {
+                let old = self.board_style.trim().to_ascii_lowercase();
+                let problem = if BoardStyle::REMOVED.contains(&old.as_str()) {
+                    "no longer supported"
+                } else {
+                    "invalid"
+                };
+                warnings.push(format!(
+                    "board_style '{}' is {problem}, so circle is being used",
+                    self.board_style.trim()
+                ));
+                default_board_style()
             }
         };
 
@@ -935,6 +1025,7 @@ struct SettingsDraft {
     language: String,
     temperature_unit: String,
     theme: String,
+    board_style: String,
 }
 
 impl Default for SettingsDraft {
@@ -945,8 +1036,31 @@ impl Default for SettingsDraft {
             language: default_language(),
             temperature_unit: default_unit(),
             theme: default_theme(),
+            board_style: default_board_style(),
         }
     }
+}
+
+impl SettingsDraft {
+    fn of(settings: &Settings, start_with_windows: bool) -> Self {
+        Self {
+            list: settings.city_list(),
+            start_with_windows,
+            language: settings.language.clone(),
+            temperature_unit: settings.temperature_unit.clone(),
+            theme: settings.theme.clone(),
+            board_style: settings.board_style.clone(),
+        }
+    }
+}
+
+/// Which form searches for cities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorPlace {
+    /// Settings of the classic board. New cities wait for Save there.
+    Settings,
+    /// Cities of the circle board. Changes are saved at once.
+    Cities,
 }
 
 #[derive(Debug, Default)]
@@ -960,13 +1074,8 @@ struct SettingsEditor {
     busy: Option<SettingsBusy>,
     status: String,
     status_is_error: bool,
-    /// Last window height requested to fit the content.
-    fitted_height: f32,
     /// City to scroll to in the list, e.g. the one just added.
     reveal_city: Option<usize>,
-    /// Set while the window fades out. `open` stays true until it is gone.
-    closing: Option<Instant>,
-    fade: Fade,
 }
 
 impl SettingsEditor {
@@ -974,16 +1083,33 @@ impl SettingsEditor {
     /// replaces the usual message.
     fn add_city(&mut self, city: SavedCity, note: Option<String>) {
         let added = self.draft.list.add(city);
+        let labels = city_labels(&self.draft.list.cities, &self.draft.language);
+        let next = tr(
+            &self.draft.language,
+            "Bấm Lưu để áp dụng.",
+            "Click Save to apply it.",
+        )
+        .to_owned();
+        self.report_added(labels, added, note, &next);
+    }
+
+    /// Say what became of a found place. `labels` are the cities in the list
+    /// and `next` is what the user can do now.
+    fn report_added(
+        &mut self,
+        mut labels: Vec<String>,
+        added: std::result::Result<usize, usize>,
+        note: Option<String>,
+        next: &str,
+    ) {
         let index = added.unwrap_or_else(|index| index);
         let language = self.draft.language.clone();
-        let label = city_labels(&self.draft.list.cities, &language).swap_remove(index);
+        let label = labels.swap_remove(index);
         self.status = match (added, note) {
             (Ok(_), Some(note)) => note,
-            (Ok(_), None) => format!(
-                "{} {label}. {}",
-                tr(&language, "Đã thêm", "Added"),
-                tr(&language, "Bấm Lưu để áp dụng.", "Click Save to apply it."),
-            ),
+            (Ok(_), None) => format!("{} {label}. {next}", tr(&language, "Đã thêm", "Added"))
+                .trim_end()
+                .to_owned(),
             (Err(_), _) => format!(
                 "{}: {label}.",
                 tr(&language, "Đã có trong danh sách", "Already in the list"),
@@ -996,74 +1122,98 @@ impl SettingsEditor {
         self.results.clear();
     }
 
-    /// Start fading out. Repeated calls do not restart it.
-    fn begin_close(&mut self) {
-        self.closing.get_or_insert_with(Instant::now);
+    /// Start over with the saved settings. A location request that is still
+    /// running keeps its message.
+    fn load(&mut self, draft: SettingsDraft) {
+        self.stop_search();
+        self.reveal_city = Some(draft.list.active);
+        self.draft = draft;
+        self.search_query.clear();
+        self.results.clear();
+        // A finished save must not leave "Saving..." behind on reopen.
+        if self.busy == Some(SettingsBusy::Saving) {
+            self.busy = None;
+        }
+        if self.busy.is_none() {
+            self.status.clear();
+            self.status_is_error = false;
+        }
+    }
+
+    /// Forget a search that is waiting or running.
+    fn stop_search(&mut self) {
         self.search_debounce_since = None;
-    }
-
-    /// Fully transparent: the window can be hidden without a visible change.
-    fn finish_close(&mut self) {
-        self.open = false;
-        self.closing = None;
-        self.fade = Fade::HIDDEN;
-    }
-
-    /// Show the window, or turn a running fade-out around from its current
-    /// level.
-    fn begin_open(&mut self) {
-        if !self.open {
-            self.fade = Fade::HIDDEN;
-        }
-        self.open = true;
-        self.closing = None;
-    }
-}
-
-const SETTINGS_FADE_SECONDS: f64 = 0.12;
-/// Finish closing without the fade when Settings stops drawing, e.g. while
-/// minimized.
-const SETTINGS_CLOSE_TIMEOUT: Duration = Duration::from_millis(400);
-
-/// Opacity of the Settings window, moved a little on every frame.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Fade {
-    level: f32,
-    last_step: Option<f64>,
-}
-
-impl Default for Fade {
-    fn default() -> Self {
-        Self {
-            level: 1.0,
-            last_step: None,
+        self.search_generation = self.search_generation.wrapping_add(1);
+        if self.busy == Some(SettingsBusy::Searching) {
+            self.busy = None;
         }
     }
-}
 
-impl Fade {
-    const HIDDEN: Self = Self {
-        level: 0.0,
-        last_step: None,
-    };
-
-    fn step(&mut self, show: bool, now: f64) -> f32 {
-        // One slow frame must not skip the fade.
-        let elapsed = self
-            .last_step
-            .replace(now)
-            .map_or(0.0, |last| (now - last).clamp(0.0, 0.034));
-        let change = (elapsed / SETTINGS_FADE_SECONDS) as f32;
-        self.level = if show {
-            self.level + change
+    /// What is going on, while something is.
+    fn progress(&self) -> Option<&str> {
+        let lang = &self.draft.language;
+        let message = match self.busy? {
+            SettingsBusy::Searching => tr(lang, "Đang tìm...", "Searching..."),
+            SettingsBusy::Locating => tr(
+                lang,
+                "Đang chờ vị trí từ Windows...",
+                "Waiting for Windows location...",
+            ),
+            SettingsBusy::Saving => tr(lang, "Đang lưu...", "Saving..."),
+        };
+        Some(if self.status.is_empty() {
+            message
         } else {
-            self.level - change
+            &self.status
+        })
+    }
+
+    fn fail(&mut self, status: impl Into<String>) {
+        self.busy = None;
+        self.status = status.into();
+        self.status_is_error = true;
+    }
+
+    fn search_finished(
+        &mut self,
+        generation: u64,
+        result: std::result::Result<Vec<weather::CityResult>, String>,
+    ) {
+        if generation != self.search_generation {
+            return;
         }
-        .clamp(0.0, 1.0);
-        self.level
+        let lang = self.draft.language.clone();
+        match result {
+            Ok(results) => {
+                self.busy = None;
+                self.status = if results.is_empty() {
+                    tr(
+                        &lang,
+                        "Không tìm thấy thành phố phù hợp.",
+                        "No matching cities found.",
+                    )
+                    .into()
+                } else {
+                    format!(
+                        "{} {} {}.",
+                        tr(&lang, "Tìm thấy", "Found"),
+                        results.len(),
+                        tr(&lang, "vị trí phù hợp", "matching locations"),
+                    )
+                };
+                self.status_is_error = false;
+                self.results = results;
+            }
+            Err(error) => {
+                self.fail(format!(
+                    "{}: {error}",
+                    tr(&lang, "Tìm thành phố thất bại", "City search failed")
+                ));
+                self.results.clear();
+            }
+        }
     }
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsBusy {
     Searching,
@@ -1073,27 +1223,37 @@ enum SettingsBusy {
 
 enum SettingsAction {
     SearchCities {
+        place: EditorPlace,
         query: String,
         generation: u64,
         language: String,
     },
     UseLocation {
+        place: EditorPlace,
         access: weather::LocationAccessRequest,
         language: String,
     },
     Save(SettingsDraft),
+    /// Change the saved cities at once, without Save.
+    AddCity(SavedCity),
+    RemoveCity(SavedCity),
 }
 
 enum SettingsEvent {
     SearchFinished {
+        place: EditorPlace,
         generation: u64,
         result: std::result::Result<Vec<weather::CityResult>, String>,
     },
-    LocationFinished(std::result::Result<weather::DetectedLocation, String>),
+    LocationFinished {
+        place: EditorPlace,
+        result: std::result::Result<weather::DetectedLocation, String>,
+    },
 }
 
 fn begin_city_search(
     editor: &mut SettingsEditor,
+    place: EditorPlace,
     query: String,
     action_tx: &Sender<SettingsAction>,
     language: &str,
@@ -1117,6 +1277,7 @@ fn begin_city_search(
     editor.status_is_error = false;
     if action_tx
         .send(SettingsAction::SearchCities {
+            place,
             query,
             generation,
             language: language.to_string(),
@@ -1157,8 +1318,10 @@ fn settings_widget(
     enabled: bool,
     widget: impl egui::Widget,
 ) -> egui::Response {
-    // Keyed by position: rows that come and go below must not change it.
-    let id = (rect.left().round() as i32, rect.top().round() as i32);
+    // Keyed by the place in the form: rows that come and go below must not change
+    // it, nor may scrolling and sliding, which would lose the keyboard.
+    let place = rect.min - ui.min_rect().min;
+    let id = (place.x.round() as i32, place.y.round() as i32);
     let mut child = egui::Ui::new(
         ui.ctx().clone(),
         ui.id().with(id),
@@ -1180,7 +1343,12 @@ fn settings_widget(
     if !enabled {
         child.disable();
     }
-    child.add(widget)
+    let response = child.add(widget);
+    if response.gained_focus() {
+        // Reached with Tab in a form that scrolls.
+        response.scroll_to_me(None);
+    }
+    response
 }
 
 /// Stop taking input without the dimmed look of disabled widgets.
@@ -1198,6 +1366,8 @@ enum RoundIcon {
     Refresh,
     Settings,
     Minimize,
+    Maximize,
+    Restore,
     Close,
 }
 
@@ -1252,6 +1422,27 @@ fn sized_round_button(
             line((-4.0, 4.0), (4.0, -4.0));
         }
         RoundIcon::Minimize => line((-4.5, 0.0), (4.5, 0.0)),
+        RoundIcon::Maximize | RoundIcon::Restore => {
+            let window = |from: (f32, f32), to: (f32, f32)| {
+                painter.rect_stroke(
+                    egui::Rect::from_two_pos(
+                        center + egui::Vec2::from(from) * scale,
+                        center + egui::Vec2::from(to) * scale,
+                    ),
+                    egui::CornerRadius::same(2),
+                    stroke,
+                    egui::StrokeKind::Middle,
+                );
+            };
+            if icon == RoundIcon::Maximize {
+                window((-4.2, -4.2), (4.2, 4.2));
+            } else {
+                // The smaller window in front of the large one.
+                window((-4.6, -2.0), (2.0, 4.6));
+                line((-1.6, -4.6), (4.6, -4.6));
+                line((4.6, -4.6), (4.6, 1.6));
+            }
+        }
         RoundIcon::Refresh => {
             let points: Vec<egui::Pos2> = (0..=24)
                 .map(|step| {
@@ -1354,6 +1545,46 @@ fn city_menu_rect(
     [x, y, width, height].map(|value| value as f32)
 }
 
+/// Clickable rows of the saved cities; the active one is marked. Returns the
+/// clicked entry.
+fn city_rows(
+    ui: &mut egui::Ui,
+    labels: &[String],
+    active: usize,
+    scroll_bar: f32,
+) -> Option<usize> {
+    let mut chosen = None;
+    for (index, label) in labels.iter().enumerate() {
+        let (row, response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width() - scroll_bar, CITY_MENU_ROW_HEIGHT),
+            egui::Sense::click(),
+        );
+        let fill = if response.is_pointer_button_down_on() {
+            flyout_palette::CONTROL_ACTIVE()
+        } else if response.hovered() {
+            flyout_palette::CONTROL_HOVER()
+        } else if index == active {
+            flyout_palette::CONTROL()
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        ui.painter()
+            .rect_filled(row, egui::CornerRadius::same(10), fill);
+        if index == active {
+            ui.painter().rect_stroke(
+                row.shrink(0.5),
+                egui::CornerRadius::same(10),
+                egui::Stroke::new(1.0_f32, accent_border(true)),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if city_row_text(ui, row, label, index == active, response).clicked() {
+            chosen = Some(index);
+        }
+    }
+    chosen
+}
+
 /// The city dropdown. Returns the clicked entry. `opened` differs for every
 /// opening: the first frame then scrolls to the active city.
 fn city_menu_panel(
@@ -1396,38 +1627,69 @@ fn city_menu_panel(
                         area.vertical_scroll_offset(middle.min(content - inner.height()).max(0.0));
                 }
                 area.show(ui, |ui| {
-                    for (index, label) in labels.iter().enumerate() {
-                        let (row, response) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width() - scroll_bar, CITY_MENU_ROW_HEIGHT),
-                            egui::Sense::click(),
-                        );
-                        let fill = if response.is_pointer_button_down_on() {
-                            flyout_palette::CONTROL_ACTIVE()
-                        } else if response.hovered() {
-                            flyout_palette::CONTROL_HOVER()
-                        } else if index == active {
-                            flyout_palette::CONTROL()
-                        } else {
-                            egui::Color32::TRANSPARENT
-                        };
-                        ui.painter()
-                            .rect_filled(row, egui::CornerRadius::same(10), fill);
-                        if index == active {
-                            ui.painter().rect_stroke(
-                                row.shrink(0.5),
-                                egui::CornerRadius::same(10),
-                                egui::Stroke::new(1.0_f32, accent_border(true)),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
-                        if city_row_text(ui, row, label, index == active, response).clicked() {
-                            chosen = Some(index);
-                        }
-                    }
+                    chosen = city_rows(ui, labels, active, scroll_bar);
                 });
             });
         });
     chosen
+}
+
+/// One saved city with its remove button. Returns whether the name and whether
+/// the button was clicked; only a `selectable` name reacts to the pointer.
+#[allow(clippy::too_many_arguments)]
+fn saved_city_row(
+    ui: &mut egui::Ui,
+    row: egui::Rect,
+    index: usize,
+    label: &str,
+    active: bool,
+    removable: bool,
+    selectable: bool,
+    language: &str,
+) -> (bool, bool) {
+    let text = row.with_max_x(row.right() - 28.0);
+    let sense = if selectable {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let name = ui.interact(text, ui.id().with(("city", index)), sense);
+    let fill = if selectable && name.is_pointer_button_down_on() {
+        flyout_palette::CONTROL_ACTIVE()
+    } else if active || (selectable && name.hovered()) {
+        flyout_palette::CONTROL_HOVER()
+    } else {
+        flyout_palette::ROW_FILL()
+    };
+    ui.painter()
+        .rect_filled(row, egui::CornerRadius::same(8), fill);
+    if active {
+        ui.painter().rect_stroke(
+            row.shrink(0.5),
+            egui::CornerRadius::same(8),
+            egui::Stroke::new(1.0_f32, accent_border(true)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let name = city_row_text(ui, text, label, active, name);
+    let tooltip = if removable {
+        tr(language, "Xoá khỏi danh sách", "Remove from the list")
+    } else {
+        tr(
+            language,
+            "Cần giữ lại ít nhất một thành phố",
+            "At least one city has to stay",
+        )
+    };
+    let remove = sized_round_button(
+        ui,
+        egui::pos2(row.right() - 16.0, row.center().y),
+        20.0,
+        RoundIcon::Close,
+        removable,
+        tooltip,
+    );
+    (name.clicked(), remove.clicked())
 }
 
 /// The saved cities in Settings, each with a remove button.
@@ -1449,71 +1711,22 @@ fn settings_city_list(ui: &mut egui::Ui, editor: &mut SettingsEditor, language: 
         paint_centered(ui.painter(), row.center(), text);
         return;
     }
-    let content = labels.len() as f32 * (GLASS_BUTTON_HEIGHT + SETTINGS_CITY_GAP);
-    let scroll_bar = if content - SETTINGS_CITY_GAP > SETTINGS_RESULTS_HEIGHT {
-        12.0
-    } else {
-        0.0
-    };
     let reveal = editor.reveal_city.take();
     let removable = labels.len() > 1;
     let mut removed = None;
-    egui::ScrollArea::vertical()
-        .id_salt("settings-cities")
-        .max_height(SETTINGS_RESULTS_HEIGHT)
-        .min_scrolled_height(SETTINGS_RESULTS_HEIGHT)
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = SETTINGS_CITY_GAP;
-            for (index, label) in labels.iter().enumerate() {
-                let row = settings_row(ui, GLASS_BUTTON_HEIGHT);
-                if reveal == Some(index) {
-                    ui.scroll_to_rect(row, None);
-                }
-                let row = row.with_max_x(row.right() - scroll_bar);
-                let active = index == editor.draft.list.active;
-                ui.painter().rect_filled(
-                    row,
-                    egui::CornerRadius::same(8),
-                    if active {
-                        flyout_palette::CONTROL_HOVER()
-                    } else {
-                        flyout_palette::ROW_FILL()
-                    },
-                );
-                if active {
-                    ui.painter().rect_stroke(
-                        row.shrink(0.5),
-                        egui::CornerRadius::same(8),
-                        egui::Stroke::new(1.0_f32, accent_border(true)),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-                let text = row.with_max_x(row.right() - 28.0);
-                let hover = ui.interact(text, ui.id().with(("city", index)), egui::Sense::hover());
-                city_row_text(ui, text, label, active, hover);
-                let tooltip = if removable {
-                    tr(language, "Xoá khỏi danh sách", "Remove from the list")
-                } else {
-                    tr(
-                        language,
-                        "Cần giữ lại ít nhất một thành phố",
-                        "At least one city has to stay",
-                    )
-                };
-                if sized_round_button(
-                    ui,
-                    egui::pos2(row.right() - 16.0, row.center().y),
-                    20.0,
-                    RoundIcon::Close,
-                    removable,
-                    tooltip,
-                )
-                .clicked()
-                {
-                    removed = Some(index);
-                }
-            }
-        });
+    for (index, label) in labels.iter().enumerate() {
+        if index > 0 {
+            ui.add_space(SETTINGS_CITY_GAP);
+        }
+        let row = settings_row(ui, GLASS_BUTTON_HEIGHT);
+        if reveal == Some(index) {
+            ui.scroll_to_rect(row, None);
+        }
+        let active = index == editor.draft.list.active;
+        if saved_city_row(ui, row, index, label, active, removable, false, language).1 {
+            removed = Some(index);
+        }
+    }
     if let Some(index) = removed {
         if editor.draft.list.remove(index) {
             editor.status = format!(
@@ -1563,478 +1776,275 @@ fn settings_halves(rect: egui::Rect) -> [egui::Rect; 2] {
     ]
 }
 
-/// New top edge when a window of `height` would run past the bottom of the
-/// work area, or None when it fits where it is.
-fn settings_top_to_fit(top: f32, height: f32, work_top: f32, work_bottom: f32) -> Option<f32> {
-    (top + height > work_bottom).then(|| (work_bottom - height).max(work_top))
+fn settings_thirds(rect: egui::Rect) -> [egui::Rect; 3] {
+    let width = (rect.width() - SETTINGS_COLUMN_GAP * 2.0) / 3.0;
+    [0.0, 1.0, 2.0].map(|index| {
+        egui::Rect::from_min_size(
+            egui::pos2(
+                rect.left() + index * (width + SETTINGS_COLUMN_GAP),
+                rect.top(),
+            ),
+            egui::vec2(width, rect.height()),
+        )
+    })
 }
 
-/// Resize the Settings window to its measured content height.
-fn fit_settings_window(ctx: &egui::Context, editor: &mut SettingsEditor, height: f32) {
-    // One request per height: a size Windows refuses must not cause an
-    // endless resize/repaint loop.
-    if editor.fitted_height == height {
-        return;
+fn settings_caption(ui: &egui::Ui, center: egui::Pos2, text: &str) {
+    let text = single_line(
+        ui.painter(),
+        text,
+        14.0,
+        flyout_palette::SECONDARY(),
+        f32::INFINITY,
+    );
+    paint_centered(ui.painter(), center, text);
+}
+
+/// Language, temperature unit, appearance and board style, with `gap` below
+/// every row.
+fn settings_options(ui: &mut egui::Ui, draft: &mut SettingsDraft, gap: f32) {
+    // The rows follow the draft language, so picking one previews it.
+    let lang = draft.language.clone();
+    // Language on the left and temperature on the right share one row.
+    let captions = settings_row(ui, SETTINGS_CAPTION_HEIGHT);
+    ui.add_space(SETTINGS_CAPTION_GAP);
+    let choices = settings_row(ui, GLASS_BUTTON_HEIGHT);
+    ui.add_space(gap);
+    let languages = choices.with_max_x(choices.left() + choices.width() * 0.56);
+    let units = choices.with_min_x(choices.right() - choices.width() * 0.37);
+    for (group, text) in [
+        (languages, tr(&lang, "Ngôn ngữ", "Language")),
+        (units, tr(&lang, "Nhiệt độ", "Temperature")),
+    ] {
+        settings_caption(ui, egui::pos2(group.center().x, captions.center().y), text);
     }
-    editor.fitted_height = height;
-    let scale = ctx.pixels_per_point().max(0.5);
-    if let Some(outer) = ctx.input(|input| input.viewport().outer_rect) {
-        let center = outer.center() * scale;
-        let top = monitor_work_area_physical(center.x as f64, center.y as f64).and_then(|area| {
-            settings_top_to_fit(
-                outer.top(),
-                height,
-                area.1 as f32 / scale,
-                area.3 as f32 / scale,
-            )
-        });
-        if let Some(top) = top {
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
-                outer.left(),
-                top,
-            )));
+    let [vietnamese, english] = settings_halves(languages);
+    let [celsius, fahrenheit] = settings_halves(units);
+    for (rect, label, code) in [(vietnamese, "Tiếng Việt", "vi"), (english, "English", "en")] {
+        let selected = is_vi(&draft.language) == (code == "vi");
+        if settings_choice(ui, rect, selected, label).clicked() {
+            draft.language = code.into();
         }
     }
-    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-        SETTINGS_WIDTH,
-        height,
-    )));
+    for (rect, label, unit) in [(celsius, "°C", "celsius"), (fahrenheit, "°F", "fahrenheit")] {
+        let selected = (draft.temperature_unit == "fahrenheit") == (unit == "fahrenheit");
+        if settings_choice(ui, rect, selected, label).clicked() {
+            draft.temperature_unit = unit.into();
+        }
+    }
+
+    // Appearance previews at once on every surface; it is only
+    // kept if the user presses Save, like the language above.
+    let theme_caption = settings_row(ui, SETTINGS_CAPTION_HEIGHT);
+    settings_caption(
+        ui,
+        theme_caption.center(),
+        tr(&lang, "Giao diện", "Appearance"),
+    );
+    ui.add_space(SETTINGS_CAPTION_GAP);
+    let theme_row = settings_row(ui, GLASS_BUTTON_HEIGHT);
+    ui.add_space(gap);
+    for (rect, (label, theme)) in settings_thirds(theme_row).into_iter().zip([
+        (tr(&lang, "Sáng", "Light"), "light"),
+        (tr(&lang, "Tối", "Dark"), "dark"),
+        (tr(&lang, "Theo Windows", "System"), "system"),
+    ]) {
+        let selected = draft.theme == theme;
+        if settings_choice(ui, rect, selected, label).clicked() {
+            draft.theme = theme.into();
+            ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }
+
+    // The board also previews at once, like the appearance.
+    let board_caption = settings_row(ui, SETTINGS_CAPTION_HEIGHT);
+    settings_caption(
+        ui,
+        board_caption.center(),
+        tr(&lang, "Kiểu bảng chính", "Main board style"),
+    );
+    ui.add_space(SETTINGS_CAPTION_GAP);
+    let board_row = settings_row(ui, GLASS_BUTTON_HEIGHT);
+    ui.add_space(gap);
+    for (rect, style) in settings_halves(board_row).into_iter().zip(BoardStyle::ALL) {
+        let selected = draft.board_style == style.code();
+        if settings_choice(ui, rect, selected, style.label(&lang)).clicked() {
+            draft.board_style = style.code().into();
+            // The root viewport draws the board.
+            ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }
 }
 
-/// Settings content. Returns the window height that fits it exactly.
-fn settings_panel(
-    settings_ctx: &egui::Context,
+/// Search field and button in one row. The search starts by itself shortly
+/// after the last key.
+fn city_search_row(
+    ui: &egui::Ui,
+    row: egui::Rect,
     editor: &mut SettingsEditor,
+    place: EditorPlace,
     action_tx: &Sender<SettingsAction>,
-    glass: f32,
-) -> f32 {
-    egui::CentralPanel::default()
-        .frame(
-            egui::Frame::NONE
-                .fill(egui::Color32::TRANSPARENT)
-                .inner_margin(egui::Margin::same(SETTINGS_PADDING as i8)),
-        )
-        .show(settings_ctx, |ui| {
-            // Preview the draft theme in this very frame; the root update
-            // then carries it to the board, popup and menus. Accent values
-            // already in the shared appearance are kept as they are.
-            set_ui_appearance(
-                theme_is_light(&editor.draft.theme),
-                packed_accent(UI_ACCENT.load(Ordering::SeqCst)),
-                packed_accent(UI_ACCENT_INACTIVE.load(Ordering::SeqCst)),
-            );
-            apply_liquid_glass_visuals(ui);
-            ui.set_opacity(editor.fade.level);
-            if editor.closing.is_some() {
-                freeze_ui(ui);
-            }
-            let card = ui.max_rect().expand(SETTINGS_PADDING - SETTINGS_INSET);
-            paint_liquid_glass(
-                ui.painter(),
-                card,
-                22.0,
-                glass,
-                settings_ctx
-                    .input(|input| input.viewport().focused)
-                    .unwrap_or(true),
-            );
-            // Blue-grey card frame like the flyout forecast cards.
-            ui.painter().rect_filled(
-                card.shrink(8.0),
-                egui::CornerRadius::same(14),
-                glass_card_fill(glass),
-            );
-            // Dragging any empty background area moves the
-            // borderless window, not just the title text.
-            // Widgets added after this take precedence, so
-            // inputs and buttons still work normally.
-            let background_drag = ui.interact(
-                card,
-                ui.id().with("settings_drag_background"),
-                egui::Sense::drag(),
-            );
-            if background_drag.drag_started() {
-                settings_ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-            }
-            // All distances between rows are explicit.
-            ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-            // The Settings window follows the draft language, so
-            // picking a language previews it immediately; Save
-            // applies it to the whole app.
-            let lang = editor.draft.language.clone();
-            ui.spacing_mut().button_padding = GLASS_BUTTON_PADDING.into();
+    hint: &str,
+) {
+    let lang = editor.draft.language.clone();
+    let button_rect = row.with_min_x(row.right() - 78.0);
+    let field_rect = row.with_max_x(button_rect.left() - SETTINGS_COLUMN_GAP);
+    let query_response = settings_widget(
+        ui,
+        field_rect,
+        true,
+        egui::TextEdit::singleline(&mut editor.search_query)
+            // Fixed, so that it keeps the keyboard while a panel slides.
+            .id(ui.id().with("city-search"))
+            .hint_text(hint)
+            .margin(egui::Margin::symmetric(12, 4))
+            .min_size(egui::vec2(0.0, GLASS_BUTTON_HEIGHT))
+            .vertical_align(egui::Align::Center)
+            .desired_width(field_rect.width() - 24.0),
+    );
+    if query_response.changed() {
+        let can_search = !matches!(
+            editor.busy,
+            Some(SettingsBusy::Locating | SettingsBusy::Saving)
+        );
+        editor.search_generation = editor.search_generation.wrapping_add(1);
+        editor.search_debounce_since =
+            (can_search && editor.search_query.trim().len() >= 2).then(Instant::now);
+        editor.results.clear();
+        editor.status.clear();
+        editor.status_is_error = false;
+        if editor.busy == Some(SettingsBusy::Searching) {
+            editor.busy = None;
+        }
+    }
+    let search_enabled = editor.busy.is_none();
+    let search_clicked =
+        settings_button(ui, button_rect, search_enabled, tr(&lang, "Tìm", "Search")).clicked();
+    if search_clicked {
+        let query = editor.search_query.trim().to_string();
+        begin_city_search(editor, place, query, action_tx, &lang);
+    }
 
-            // Borderless header: the title and the custom close button share
-            // one centre line. Dragging the title moves the window like any
-            // other empty area.
-            let header = settings_row(ui, GLASS_BUTTON_HEIGHT);
-            let title = single_line(
-                ui.painter(),
-                tr(&lang, "Cài đặt WeatherWidget", "WeatherWidget Settings"),
-                22.0,
-                flyout_palette::PRIMARY(),
-                header.width() - 36.0,
-            );
-            ui.painter().galley(
-                egui::pos2(header.left(), header.center().y - title.size().y / 2.0),
-                title,
-                flyout_palette::PRIMARY(),
-            );
-            // The rest of the frame is still drawn: leaving here would show
-            // an empty card for one frame.
-            if round_button(
-                ui,
-                egui::pos2(header.right() - ROUND_BUTTON_SIZE / 2.0, header.center().y),
-                RoundIcon::Close,
-                tr(&lang, "Đóng Cài đặt", "Close Settings"),
-            )
-            .clicked()
-            {
-                editor.begin_close();
-            }
-            ui.add_space(SETTINGS_ROW_GAP);
-            let line = settings_row(ui, 1.0);
-            ui.painter()
-                .rect_filled(line, 0.0, flyout_palette::DIVIDER());
-            ui.add_space(SETTINGS_ROW_GAP);
+    if let Some(since) = editor.search_debounce_since {
+        let debounce = Duration::from_millis(350);
+        let remaining = debounce.saturating_sub(since.elapsed());
+        if remaining.is_zero() {
+            let query = editor.search_query.trim().to_string();
+            begin_city_search(editor, place, query, action_tx, &lang);
+        } else {
+            ui.ctx().request_repaint_after(remaining);
+        }
+    }
+}
 
-            // Language on the left and temperature on the right share one
-            // row and reach both edges of the search row below.
-            const CAPTION_HEIGHT: f32 = 18.0;
-            let caption = |ui: &egui::Ui, center: egui::Pos2, text: &str| {
-                let text = single_line(
-                    ui.painter(),
-                    text,
-                    14.0,
-                    flyout_palette::SECONDARY(),
-                    f32::INFINITY,
-                );
-                paint_centered(ui.painter(), center, text);
-            };
-            let captions = settings_row(ui, CAPTION_HEIGHT);
-            ui.add_space(SETTINGS_CAPTION_GAP);
-            let choices = settings_row(ui, GLASS_BUTTON_HEIGHT);
-            ui.add_space(SETTINGS_ROW_GAP);
-            let languages = choices.with_max_x(choices.left() + choices.width() * 0.56);
-            let units = choices.with_min_x(choices.right() - choices.width() * 0.37);
-            for (group, text) in [
-                (languages, tr(&lang, "Ngôn ngữ", "Language")),
-                (units, tr(&lang, "Nhiệt độ", "Temperature")),
-            ] {
-                caption(ui, egui::pos2(group.center().x, captions.center().y), text);
-            }
-            let [vietnamese, english] = settings_halves(languages);
-            let [celsius, fahrenheit] = settings_halves(units);
-            for (rect, label, code) in
-                [(vietnamese, "Tiếng Việt", "vi"), (english, "English", "en")]
-            {
-                let selected = is_vi(&editor.draft.language) == (code == "vi");
-                if settings_choice(ui, rect, selected, label).clicked() {
-                    editor.draft.language = code.into();
+fn location_button(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    editor: &mut SettingsEditor,
+    place: EditorPlace,
+    action_tx: &Sender<SettingsAction>,
+) {
+    let lang = editor.draft.language.clone();
+    let location_clicked = settings_button(
+        ui,
+        rect,
+        editor.busy.is_none(),
+        tr(&lang, "Dùng vị trí của tôi", "Use my location"),
+    )
+    .clicked();
+    if location_clicked {
+        match weather::begin_location_access() {
+            Ok(access) => {
+                editor.busy = Some(SettingsBusy::Locating);
+                editor.status = tr(
+                    &lang,
+                    "Đang yêu cầu vị trí từ Windows...",
+                    "Requesting location from Windows...",
+                )
+                .into();
+                editor.status_is_error = false;
+                if action_tx
+                    .send(SettingsAction::UseLocation {
+                        place,
+                        access,
+                        language: lang.clone(),
+                    })
+                    .is_err()
+                {
+                    editor.fail(tr(
+                        &lang,
+                        "Không bắt đầu được xác định vị trí.",
+                        "Could not start location detection.",
+                    ));
                 }
             }
-            for (rect, label, unit) in
-                [(celsius, "°C", "celsius"), (fahrenheit, "°F", "fahrenheit")]
-            {
-                let selected =
-                    (editor.draft.temperature_unit == "fahrenheit") == (unit == "fahrenheit");
-                if settings_choice(ui, rect, selected, label).clicked() {
-                    editor.draft.temperature_unit = unit.into();
-                }
-            }
-
-            // Appearance previews at once on every surface; it is only
-            // kept if the user presses Save, like the language above.
-            let theme_caption = settings_row(ui, CAPTION_HEIGHT);
-            caption(
-                ui,
-                theme_caption.center(),
-                tr(&lang, "Giao diện", "Appearance"),
-            );
-            ui.add_space(SETTINGS_CAPTION_GAP);
-            let theme_row = settings_row(ui, GLASS_BUTTON_HEIGHT);
-            ui.add_space(SETTINGS_ROW_GAP);
-            let theme_width = (theme_row.width() - SETTINGS_COLUMN_GAP * 2.0) / 3.0;
-            for (index, (label, theme)) in [
-                (tr(&lang, "Sáng", "Light"), "light"),
-                (tr(&lang, "Tối", "Dark"), "dark"),
-                (tr(&lang, "Theo Windows", "System"), "system"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let left = theme_row.left() + index as f32 * (theme_width + SETTINGS_COLUMN_GAP);
-                let rect = egui::Rect::from_min_size(
-                    egui::pos2(left, theme_row.top()),
-                    egui::vec2(theme_width, GLASS_BUTTON_HEIGHT),
-                );
-                let selected = editor.draft.theme == theme;
-                if settings_choice(ui, rect, selected, label).clicked() {
-                    editor.draft.theme = theme.into();
-                }
-            }
-
-            let search_caption = settings_row(ui, CAPTION_HEIGHT);
-            caption(
-                ui,
-                search_caption.center(),
-                tr(&lang, "Tìm để thêm thành phố", "Search to add a city"),
-            );
-            ui.add_space(SETTINGS_CAPTION_GAP);
-            let search_row = settings_row(ui, GLASS_BUTTON_HEIGHT);
-            {
-                let button_rect = search_row.with_min_x(search_row.right() - 78.0);
-                let field_rect = search_row.with_max_x(button_rect.left() - SETTINGS_COLUMN_GAP);
-                let query_response = settings_widget(
-                    ui,
-                    field_rect,
-                    true,
-                    egui::TextEdit::singleline(&mut editor.search_query)
-                        .id_salt("settings-search")
-                        .hint_text(tr(
-                            &lang,
-                            "Thành phố, vùng hoặc quốc gia",
-                            "City, region, or country",
-                        ))
-                        .margin(egui::Margin::symmetric(12, 4))
-                        .min_size(egui::vec2(0.0, GLASS_BUTTON_HEIGHT))
-                        .vertical_align(egui::Align::Center)
-                        .desired_width(field_rect.width() - 24.0),
-                );
-                if query_response.changed() {
-                    let can_search = !matches!(
-                        editor.busy,
-                        Some(SettingsBusy::Locating | SettingsBusy::Saving)
-                    );
-                    editor.search_generation = editor.search_generation.wrapping_add(1);
-                    editor.search_debounce_since =
-                        (can_search && editor.search_query.trim().len() >= 2).then(Instant::now);
-                    editor.results.clear();
-                    editor.status.clear();
-                    editor.status_is_error = false;
-                    if editor.busy == Some(SettingsBusy::Searching) {
-                        editor.busy = None;
-                    }
-                }
-                let search_enabled = editor.busy.is_none();
-                let search_clicked =
-                    settings_button(ui, button_rect, search_enabled, tr(&lang, "Tìm", "Search"))
-                        .clicked();
-                if search_clicked {
-                    let query = editor.search_query.trim().to_string();
-                    begin_city_search(editor, query, &action_tx, &lang);
-                }
-            }
-            ui.add_space(SETTINGS_ROW_GAP);
-
-            if let Some(since) = editor.search_debounce_since {
-                let debounce = Duration::from_millis(350);
-                let remaining = debounce.saturating_sub(since.elapsed());
-                if remaining.is_zero() {
-                    let query = editor.search_query.trim().to_string();
-                    begin_city_search(editor, query, &action_tx, &lang);
-                } else {
-                    settings_ctx.request_repaint_after(remaining);
-                }
-            }
-
-            if !editor.results.is_empty() {
-                let results_caption = settings_row(ui, CAPTION_HEIGHT);
-                caption(
-                    ui,
-                    results_caption.center(),
+            Err(error) => {
+                editor.status = format!(
+                    "{}: {error:#}",
                     tr(
                         &lang,
-                        "Chọn một kết quả để thêm vào danh sách:",
-                        "Select a result to add it to the list:",
-                    ),
+                        "Không yêu cầu được quyền vị trí",
+                        "Could not request location permission"
+                    )
                 );
-                ui.add_space(SETTINGS_CAPTION_GAP);
-                let mut selected = None;
-                egui::ScrollArea::vertical()
-                    .max_height(SETTINGS_RESULTS_HEIGHT)
-                    // Keep the full list height even before the
-                    // window has grown to make room for it.
-                    .min_scrolled_height(SETTINGS_RESULTS_HEIGHT)
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        for place in &editor.results {
-                            let label = place.display_name();
-                            if ui.selectable_label(false, label).clicked() {
-                                selected = Some(place.clone());
-                            }
-                        }
-                    });
-                if let Some(place) = selected {
-                    editor.add_city(SavedCity::from_search(&place), None);
-                }
-            } else {
-                let cities_caption = settings_row(ui, CAPTION_HEIGHT);
-                caption(
-                    ui,
-                    cities_caption.center(),
-                    tr(&lang, "Thành phố đã lưu", "Saved cities"),
-                );
-                ui.add_space(SETTINGS_CAPTION_GAP);
-                settings_city_list(ui, editor, &lang);
+                editor.status_is_error = true;
             }
-            ui.add_space(SETTINGS_ROW_GAP);
+        }
+    }
+}
 
-            let centered = |row: egui::Rect| {
-                egui::Rect::from_center_size(row.center(), egui::vec2(200.0, GLASS_BUTTON_HEIGHT))
-            };
-            let location_row = settings_row(ui, GLASS_BUTTON_HEIGHT);
-            let location_clicked = settings_button(
-                ui,
-                centered(location_row),
-                editor.busy.is_none(),
-                tr(&lang, "Dùng vị trí của tôi", "Use my location"),
-            )
-            .clicked();
-            if location_clicked {
-                match weather::begin_location_access() {
-                    Ok(access) => {
-                        editor.busy = Some(SettingsBusy::Locating);
-                        editor.status = tr(
-                            &lang,
-                            "Đang yêu cầu vị trí từ Windows...",
-                            "Requesting location from Windows...",
-                        )
-                        .into();
-                        editor.status_is_error = false;
-                        if action_tx
-                            .send(SettingsAction::UseLocation {
-                                access,
-                                language: lang.clone(),
-                            })
-                            .is_err()
-                        {
-                            editor.busy = None;
-                            editor.status = tr(
-                                &lang,
-                                "Không bắt đầu được xác định vị trí.",
-                                "Could not start location detection.",
-                            )
-                            .into();
-                            editor.status_is_error = true;
-                        }
-                    }
-                    Err(error) => {
-                        editor.status = format!(
-                            "{}: {error:#}",
-                            tr(
-                                &lang,
-                                "Không yêu cầu được quyền vị trí",
-                                "Could not request location permission"
-                            )
-                        );
-                        editor.status_is_error = true;
-                    }
-                }
-            }
+fn startup_checkbox(ui: &mut egui::Ui, row: egui::Rect, editor: &mut SettingsEditor) {
+    let lang = editor.draft.language.clone();
+    // A square box: the round one of the buttons looks like a
+    // radio button.
+    let style = Arc::clone(ui.style());
+    let widgets = &mut ui.visuals_mut().widgets;
+    for state in [
+        &mut widgets.inactive,
+        &mut widgets.hovered,
+        &mut widgets.active,
+    ] {
+        state.corner_radius = egui::CornerRadius::same(4);
+        state.fg_stroke.width = 2.0;
+    }
+    ui.spacing_mut().icon_width = 18.0;
+    ui.spacing_mut().icon_width_inner = 11.0;
+    ui.spacing_mut().icon_spacing = 8.0;
+    settings_widget(
+        ui,
+        egui::Rect::from_center_size(row.center(), egui::vec2(220.0, SETTINGS_CHECK_HEIGHT)),
+        editor.busy != Some(SettingsBusy::Saving),
+        egui::Checkbox::new(
+            &mut editor.draft.start_with_windows,
+            tr(&lang, "Khởi động cùng Windows", "Start with Windows"),
+        ),
+    );
+    ui.set_style(style);
+}
 
-            ui.add_space(SETTINGS_ROW_GAP);
-            let startup_row = settings_row(ui, SETTINGS_CHECK_HEIGHT);
-            {
-                // A square box: the round one of the buttons looks like a
-                // radio button.
-                let style = Arc::clone(ui.style());
-                let widgets = &mut ui.visuals_mut().widgets;
-                for state in [
-                    &mut widgets.inactive,
-                    &mut widgets.hovered,
-                    &mut widgets.active,
-                ] {
-                    state.corner_radius = egui::CornerRadius::same(4);
-                    state.fg_stroke.width = 2.0;
-                }
-                ui.spacing_mut().icon_width = 18.0;
-                ui.spacing_mut().icon_width_inner = 11.0;
-                ui.spacing_mut().icon_spacing = 8.0;
-                settings_widget(
-                    ui,
-                    egui::Rect::from_center_size(
-                        startup_row.center(),
-                        egui::vec2(220.0, SETTINGS_CHECK_HEIGHT),
-                    ),
-                    editor.busy != Some(SettingsBusy::Saving),
-                    egui::Checkbox::new(
-                        &mut editor.draft.start_with_windows,
-                        tr(&lang, "Khởi động cùng Windows", "Start with Windows"),
-                    ),
-                );
-                ui.set_style(style);
-            }
-
-            ui.add_space(SETTINGS_ROW_GAP);
-            let save_row = settings_row(ui, GLASS_BUTTON_HEIGHT);
-            {
-                let save_enabled = editor.busy.is_none();
-                let save_rect = centered(save_row);
-                if settings_button(ui, save_rect, save_enabled, tr(&lang, "Lưu", "Save")).clicked()
-                {
-                    editor.busy = Some(SettingsBusy::Saving);
-                    editor.status = tr(&lang, "Đang lưu...", "Saving...").into();
-                    editor.status_is_error = false;
-                    if action_tx
-                        .send(SettingsAction::Save(editor.draft.clone()))
-                        .is_err()
-                    {
-                        editor.busy = None;
-                        editor.status =
-                            tr(&lang, "Không lưu được cài đặt.", "Could not save settings.").into();
-                        editor.status_is_error = true;
-                    }
-                }
-            }
-
-            // Progress and messages come last, so they never move a button.
-            if let Some(busy) = editor.busy {
-                let message = if editor.status.is_empty() {
-                    match busy {
-                        SettingsBusy::Searching => tr(&lang, "Đang tìm...", "Searching..."),
-                        SettingsBusy::Locating => tr(
-                            &lang,
-                            "Đang chờ vị trí từ Windows...",
-                            "Waiting for Windows location...",
-                        ),
-                        SettingsBusy::Saving => tr(&lang, "Đang lưu...", "Saving..."),
-                    }
-                } else {
-                    &editor.status
-                };
-                ui.add_space(SETTINGS_ROW_GAP);
-                let row = settings_row(ui, CAPTION_HEIGHT);
-                let text = single_line(
-                    ui.painter(),
-                    message,
-                    13.0,
-                    flyout_palette::SECONDARY(),
-                    row.width() - 24.0,
-                );
-                let left = row.center().x - (text.size().x + 24.0) / 2.0;
-                settings_spinner(ui, egui::pos2(left + 8.0, row.center().y));
-                ui.painter().galley(
-                    egui::pos2(left + 24.0, row.center().y - text.size().y / 2.0),
-                    text,
-                    flyout_palette::SECONDARY(),
-                );
-            } else if !editor.status.is_empty() {
-                let color = if editor.status_is_error {
-                    ui.visuals().error_fg_color
-                } else {
-                    flyout_palette::SECONDARY()
-                };
-                ui.add_space(SETTINGS_ROW_GAP);
-                ui.vertical_centered(|ui| {
-                    ui.label(egui::RichText::new(&editor.status).size(13.0).color(color));
-                });
-            }
-
-            let content = ui.cursor().top() - ui.max_rect().top();
-            (content + SETTINGS_PADDING * 2.0).ceil()
-        })
-        .inner
+fn save_button(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    editor: &mut SettingsEditor,
+    action_tx: &Sender<SettingsAction>,
+) {
+    let lang = editor.draft.language.clone();
+    let save_enabled = editor.busy.is_none();
+    if settings_button(ui, rect, save_enabled, tr(&lang, "Lưu", "Save")).clicked() {
+        editor.busy = Some(SettingsBusy::Saving);
+        editor.status = tr(&lang, "Đang lưu...", "Saving...").into();
+        editor.status_is_error = false;
+        if action_tx
+            .send(SettingsAction::Save(editor.draft.clone()))
+            .is_err()
+        {
+            editor.fail(tr(
+                &lang,
+                "Không lưu được cài đặt.",
+                "Could not save settings.",
+            ));
+        }
+    }
 }
 
 /// About content. Returns true when its close button was clicked.
@@ -2255,10 +2265,6 @@ fn about_panel(
     (close, action)
 }
 
-fn settings_viewport_id() -> egui::ViewportId {
-    egui::ViewportId::from_hash_of("WeatherWidget Settings")
-}
-
 fn join_warnings(warnings: Vec<String>) -> Option<String> {
     if warnings.is_empty() {
         None
@@ -2314,8 +2320,49 @@ fn replace_file(temporary: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Where the user left the weather window and how large, while it was not
+/// maximized. This is no setting: it lives in a small file of its own, so that
+/// moving the window never writes over a hand-edited settings file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+struct BoardPlace {
+    /// Top left corner in physical pixels. The window opens in the middle of
+    /// the screen until it has been moved.
+    #[serde(default)]
+    corner: Option<(f64, f64)>,
+    /// In points.
+    #[serde(default)]
+    size: Option<(f64, f64)>,
+}
+
+impl BoardPlace {
+    /// Anything missing or damaged is as if it had never been saved.
+    fn load(path: &Path) -> Self {
+        let usable = |pair: &(f64, f64)| pair.0.is_finite() && pair.1.is_finite();
+        let saved = fs::read_to_string(path)
+            .ok()
+            .and_then(|text| toml::from_str::<Self>(&text).ok())
+            .unwrap_or_default();
+        Self {
+            corner: saved.corner.filter(usable),
+            size: saved
+                .size
+                .filter(|size| usable(size) && size.0 > 0.0 && size.1 > 0.0),
+        }
+    }
+
+    fn save(&self, path: &Path) -> Result<()> {
+        let text = toml::to_string(self).context("could not serialize the window place")?;
+        let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+        fs::write(&temporary, text)
+            .with_context(|| format!("could not write {}", temporary.display()))?;
+        replace_file(&temporary, path)
+    }
+}
+
 struct AppPaths {
     settings: PathBuf,
+    /// See `BoardPlace`.
+    place: PathBuf,
     /// The single cache file of versions before the city list; every city now
     /// has its own beside it.
     cache: PathBuf,
@@ -2349,6 +2396,7 @@ fn app_paths() -> AppPaths {
 
     AppPaths {
         settings,
+        place: app_dir.join("window.toml"),
         cache,
         log,
         updates,
@@ -2390,6 +2438,30 @@ fn city_cache_path(cache: &Path, city: &SavedCity) -> PathBuf {
 
 /// Cached weather of the shown city. The old single file is still read, but
 /// like the city's own file only when its content belongs to that city.
+/// Write the settings with another city list. Removed cities leave no weather
+/// behind.
+fn save_city_list(
+    settings: &Settings,
+    list: CityList,
+    path: &Path,
+    cache: &Path,
+) -> Result<(Settings, Vec<String>)> {
+    let mut changed = settings.clone();
+    changed.set_city_list(list);
+    let warnings = changed.normalize();
+    save_settings_file(path, &changed)?;
+    remove_unused_caches(cache, settings, &changed);
+    Ok((changed, warnings))
+}
+
+fn remove_unused_caches(cache: &Path, before: &Settings, after: &Settings) {
+    for city in &before.cities {
+        if !after.cities.iter().any(|kept| kept.same_place(city)) {
+            let _ = fs::remove_file(city_cache_path(cache, city));
+        }
+    }
+}
+
 fn load_city_cache(cache: &Path, settings: &Settings) -> Option<WeatherSnapshot> {
     [
         city_cache_path(cache, &settings.shown_city()),
@@ -2655,13 +2727,7 @@ fn paint_liquid_glass(
         .max(0.0);
     let corner = egui::CornerRadius::same(radius.round().clamp(0.0, 255.0) as u8);
     painter.rect_filled(rect, corner, glass_tint(glass));
-    let rim_width = if focused { 1.6_f32 } else { 1.1_f32 };
-    painter.rect_stroke(
-        rect.shrink(rim_width * 0.5),
-        egui::CornerRadius::same((radius - rim_width * 0.5).round().clamp(0.0, 255.0) as u8),
-        egui::Stroke::new(rim_width, accent_border(focused)),
-        egui::StrokeKind::Inside,
-    );
+    let rim_width = paint_accent_rim(painter, rect, radius, focused);
     if glass > 0.0 {
         // A second, much fainter line gives the rim some thickness. It is
         // white on the dark frost and a soft grey on the light frost.
@@ -2677,6 +2743,12 @@ fn paint_liquid_glass(
             egui::StrokeKind::Inside,
         );
     }
+}
+
+/// The coloured rim just inside the edge of a card, removed at the user's
+/// request. Returns its width, now zero.
+fn paint_accent_rim(_painter: &egui::Painter, _rect: egui::Rect, _radius: f32, _focused: bool) -> f32 {
+    0.0
 }
 
 /// Frost over the blur. Dark is neutral smoke, dark enough for white text
@@ -2744,7 +2816,7 @@ fn apply_liquid_glass_visuals(ui: &mut egui::Ui) {
     };
     visuals.window_fill = egui::Color32::TRANSPARENT;
     visuals.panel_fill = egui::Color32::TRANSPARENT;
-    visuals.window_stroke = egui::Stroke::new(1.4_f32, accent);
+    visuals.window_stroke = egui::Stroke::NONE;
     visuals.window_corner_radius = egui::CornerRadius::same(22);
     visuals.menu_corner_radius = egui::CornerRadius::same(16);
     visuals.selection.bg_fill = accent.gamma_multiply(if light { 0.28 } else { 0.42 });
@@ -2995,7 +3067,31 @@ fn hourly_strip_items(
     items
 }
 
-/// Card size for the flyout: the reference proportions, shrunk to fit a
+/// Size of the board in points: as the user made it, but never larger than the
+/// work area, else the usual one.
+fn board_size(work_area: (f64, f64, f64, f64), chosen: Option<(f64, f64)>) -> (f64, f64) {
+    let Some((width, height)) = chosen else {
+        return flyout_size(work_area);
+    };
+    let fit = |wanted: f64, least: f64, room: f64| wanted.max(least).min(room).max(1.0);
+    (
+        fit(width, WINDOW_MIN_SIZE.0, work_area.2 - work_area.0),
+        fit(height, WINDOW_MIN_SIZE.1, work_area.3 - work_area.1),
+    )
+}
+
+/// Rounding of the board. A maximized one ends at the edges of the screen, where
+/// round corners would let the desktop through.
+fn board_radius(maximized: bool) -> f32 {
+    const RADIUS: f32 = 22.0;
+    if maximized {
+        0.0
+    } else {
+        RADIUS
+    }
+}
+
+/// Usual card size of the flyout: the reference proportions, shrunk to fit a
 /// smaller work area (the columns scroll sideways and get shorter bars).
 fn flyout_size(work_area: (f64, f64, f64, f64)) -> (f64, f64) {
     let work_width = (work_area.2 - work_area.0).max(0.0);
@@ -3285,10 +3381,6 @@ fn draw_sunrise_icon(ui: &mut egui::Ui, size: f32) {
 
 #[derive(Debug)]
 enum AppCommand {
-    ToggleFlyout {
-        id: u64,
-        show: bool,
-    },
     /// Left click on the tray icon.
     TrayClick,
     /// The left button was held on the tray icon.
@@ -3307,23 +3399,6 @@ enum AppCommand {
     /// Chosen in the city dropdown.
     SelectCity(SavedCity),
     CloseCityMenu,
-}
-
-#[derive(Debug, Default)]
-struct SharedState {
-    visible: AtomicBool,
-    acknowledged_command: AtomicU64,
-    next_command: AtomicU64,
-}
-
-impl SharedState {
-    fn next_command_id(&self) -> u64 {
-        self.next_command.fetch_add(1, Ordering::SeqCst) + 1
-    }
-
-    fn acknowledge(&self, id: u64) {
-        self.acknowledged_command.fetch_max(id, Ordering::SeqCst);
-    }
 }
 
 /// True while the weather window, menu, hourly popup or Settings is open.
@@ -3433,8 +3508,8 @@ fn foreground_note(own_process: bool, title: &str, class: &str) -> ForegroundNot
     if own_process {
         // The hover popup, context menu, city dropdown, backdrops and the
         // hidden tray window must not overwrite the state of the persistent
-        // weather/Settings windows behind them.
-        if title == WINDOW_TITLE || title == SETTINGS_TITLE || title == ABOUT_TITLE {
+        // weather/About windows behind them.
+        if title == WINDOW_TITLE || title == ABOUT_TITLE {
             ForegroundNote::Weather
         } else {
             ForegroundNote::Ignore
@@ -3588,7 +3663,6 @@ impl GlassNativeState {
 }
 
 static FLYOUT_GLASS_NATIVE: GlassNativeState = GlassNativeState::new();
-static SETTINGS_GLASS_NATIVE: GlassNativeState = GlassNativeState::new();
 static CONTEXT_MENU_GLASS_NATIVE: GlassNativeState = GlassNativeState::new();
 static HOURLY_POPUP_GLASS_NATIVE: GlassNativeState = GlassNativeState::new();
 static CITY_MENU_GLASS_NATIVE: GlassNativeState = GlassNativeState::new();
@@ -3619,17 +3693,15 @@ static ABOUT_GLASS_NATIVE: GlassNativeState = GlassNativeState::new();
 enum GlassSurface {
     Flyout = 0,
     ContextMenu = 1,
-    Settings = 2,
-    Hourly = 3,
-    Cities = 4,
-    About = 5,
+    Hourly = 2,
+    Cities = 3,
+    About = 4,
 }
 
 impl GlassSurface {
     const ALL: [Self; GLASS_SURFACES] = [
         Self::Flyout,
         Self::ContextMenu,
-        Self::Settings,
         Self::Hourly,
         Self::Cities,
         Self::About,
@@ -3639,7 +3711,6 @@ impl GlassSurface {
         match title {
             WINDOW_TITLE => Some(Self::Flyout),
             CONTEXT_MENU_TITLE => Some(Self::ContextMenu),
-            SETTINGS_TITLE => Some(Self::Settings),
             HOURLY_POPUP_TITLE => Some(Self::Hourly),
             CITY_MENU_TITLE => Some(Self::Cities),
             ABOUT_TITLE => Some(Self::About),
@@ -3651,7 +3722,6 @@ impl GlassSurface {
         match self {
             Self::Flyout => "flyout",
             Self::ContextMenu => "context menu",
-            Self::Settings => "settings",
             Self::Hourly => "hourly popup",
             Self::Cities => "city menu",
             Self::About => "about",
@@ -3668,7 +3738,7 @@ struct BackdropCommand {
     radius_px: f32,
 }
 
-const GLASS_SURFACES: usize = 6;
+const GLASS_SURFACES: usize = 5;
 const GLASS_FADE_MS: f32 = 140.0;
 const HOST_BACKDROP_WAKE_MESSAGE: u32 = 0x8000 + 0x47; // WM_APP + 0x47
 /// How often the backdrop thread compares a visible backdrop with its
@@ -3693,22 +3763,6 @@ static HOST_BACKDROP_LAST: Mutex<[Option<BackdropCommand>; GLASS_SURFACES]> =
     Mutex::new([None; GLASS_SURFACES]);
 static HOST_BACKDROP_LOG_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 static HOST_BACKDROP_CONTEXT: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
-
-/// Opacity (f32 bits) of the last drawn Settings frame. Its blur is a
-/// separate window on another thread and uses the same value, so both fade
-/// together.
-static SETTINGS_OPACITY: AtomicU32 = AtomicU32::new(0);
-
-fn publish_settings_opacity(level: f32) {
-    SETTINGS_OPACITY.store(level.to_bits(), Ordering::SeqCst);
-}
-
-fn backdrop_opacity(surface: GlassSurface) -> f32 {
-    match surface {
-        GlassSurface::Settings => f32::from_bits(SETTINGS_OPACITY.load(Ordering::SeqCst)),
-        _ => 1.0,
-    }
-}
 
 fn host_backdrop_log(message: &str) {
     if let Some(path) = HOST_BACKDROP_LOG_PATH.get() {
@@ -3772,7 +3826,6 @@ fn repaint_changed_glass(ctx: &egui::Context) {
             ctx.request_repaint_of(match surface {
                 GlassSurface::Flyout => egui::ViewportId::ROOT,
                 GlassSurface::ContextMenu => context_menu_viewport_id(),
-                GlassSurface::Settings => settings_viewport_id(),
                 GlassSurface::Hourly => hourly_popup_viewport_id(),
                 GlassSurface::Cities => city_menu_viewport_id(),
                 GlassSurface::About => about_viewport_id(),
@@ -4045,7 +4098,6 @@ struct BackdropState {
     window: Option<BackdropWindow>,
     shown: Option<BackdropPlacement>,
     /// Opacity last given to the blur visual.
-    opacity: Option<f32>,
     z_failures: u32,
     failed: bool,
 }
@@ -4072,11 +4124,17 @@ fn glass_target_rect(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<[i32;
         if GetClientRect(hwnd, &mut client) == 0 || ClientToScreen(hwnd, &mut origin) == 0 {
             return None;
         }
-        (client.right >= 48 && client.bottom >= 48).then_some([
+        let card = MAIN_CARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .filter(|(window, _)| *window == hwnd as usize)
+            .map_or([client.right, client.bottom], |(_, card)| card);
+        let size = [card[0].min(client.right), card[1].min(client.bottom)];
+        (size[0] >= 48 && size[1] >= 48).then_some([
             origin.x,
             origin.y,
-            origin.x + client.right,
-            origin.y + client.bottom,
+            origin.x + size[0],
+            origin.y + size[1],
         ])
     }
 }
@@ -4125,22 +4183,100 @@ fn window_is_topmost(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST as isize != 0 }
 }
 
-fn set_backdrop_opacity(state: &mut BackdropState, opacity: f32) {
-    if state.opacity == Some(opacity) {
-        return;
-    }
-    if let Some(window) = &state.window {
-        if window.root.SetOpacity(opacity).is_ok() {
-            state.opacity = Some(opacity);
+/// Blur window of the weather window, or 0 before it exists.
+static FLYOUT_BACKDROP_HWND: AtomicUsize = AtomicUsize::new(0);
+/// Where the user last dropped the weather window, in physical pixels, and
+/// whether its size changed; taken by `App::update`.
+static MAIN_DROPPED_AT: Mutex<Option<([i32; 4], bool)>> = Mutex::new(None);
+/// The user is moving or sizing the weather window right now.
+static MAIN_IN_HAND: AtomicBool = AtomicBool::new(false);
+/// The edges of the weather window can be dragged: it is open, not maximized
+/// and stands still.
+static MAIN_SIZABLE: AtomicBool = AtomicBool::new(false);
+/// New rectangle for `MAIN_PLACE_MESSAGE` and the size of the board in it, in
+/// physical pixels.
+static MAIN_PLACE: Mutex<Option<([i32; 4], [i32; 2])>> = Mutex::new(None);
+/// The weather window and the size of the board in its upper left corner, while
+/// a transition gives the window more room than the board takes.
+static MAIN_CARD: Mutex<Option<(usize, [i32; 2])>> = Mutex::new(None);
+const MAIN_PLACE_MESSAGE: u32 = 0x8000 + 0x48; // WM_APP + 0x48
+
+/// Move and size the weather window in one step. The window does it in answer
+/// to a message instead of inside a frame of the app: it can then paint the new
+/// size at once, as it does while an edge is dragged, and the old picture is
+/// not seen at the new place. A mere move follows right after the frame that
+/// asked for it was presented.
+fn put_main_window_at(rect: [i32; 4], card: [i32; 2]) {
+    if let Some(hwnd) = find_app_window() {
+        *MAIN_PLACE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((rect, card));
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                hwnd,
+                MAIN_PLACE_MESSAGE,
+                0,
+                0,
+            );
         }
     }
 }
 
-/// Blur window of the weather window, or 0 before it exists.
-static FLYOUT_BACKDROP_HWND: AtomicUsize = AtomicUsize::new(0);
-/// Top left corner, in physical pixels, where the user last dropped the
-/// weather window; taken by `App::update`.
-static MAIN_DROPPED_AT: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+/// The edge or corner of a window of `size` at a point in it, as a hit-test
+/// code of Windows. The corners reach further, to the rounding of the board.
+fn edge_grip(size: (i32, i32), point: (i32, i32), scale: f64) -> Option<u32> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
+    };
+
+    let side = |at: i32, length: i32, reach: f64| {
+        let reach = (reach * scale).round() as i32;
+        i32::from(at >= length - reach) - i32::from(at < reach)
+    };
+    let sides = |reach| (side(point.0, size.0, reach), side(point.1, size.1, reach));
+    let (corner, edge) = (sides(14.0), sides(6.0));
+    let (x, y) = if corner.0 != 0 && corner.1 != 0 {
+        corner
+    } else {
+        edge
+    };
+    match (x, y) {
+        (-1, -1) => Some(HTTOPLEFT),
+        (1, -1) => Some(HTTOPRIGHT),
+        (-1, 1) => Some(HTBOTTOMLEFT),
+        (1, 1) => Some(HTBOTTOMRIGHT),
+        (-1, _) => Some(HTLEFT),
+        (1, _) => Some(HTRIGHT),
+        (_, -1) => Some(HTTOP),
+        (_, 1) => Some(HTBOTTOM),
+        _ => None,
+    }
+}
+
+/// Limit a rectangle whose `side` (a WMSZ code) is being dragged: it stays in
+/// the work area and at least as large as `least`, and the opposite side does
+/// not move.
+fn sized_rect(rect: [i32; 4], side: u32, area: [i32; 4], least: (i32, i32)) -> [i32; 4] {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP,
+        WMSZ_TOPLEFT, WMSZ_TOPRIGHT,
+    };
+
+    let [mut left, mut top, mut right, mut bottom] = rect;
+    if matches!(side, WMSZ_LEFT | WMSZ_TOPLEFT | WMSZ_BOTTOMLEFT) {
+        left = left.max(area[0]).min(right - least.0);
+    }
+    if matches!(side, WMSZ_RIGHT | WMSZ_TOPRIGHT | WMSZ_BOTTOMRIGHT) {
+        right = right.min(area[2]).max(left + least.0);
+    }
+    if matches!(side, WMSZ_TOP | WMSZ_TOPLEFT | WMSZ_TOPRIGHT) {
+        top = top.max(area[1]).min(bottom - least.1);
+    }
+    if matches!(side, WMSZ_BOTTOM | WMSZ_BOTTOMLEFT | WMSZ_BOTTOMRIGHT) {
+        bottom = bottom.min(area[3]).max(top + least.1);
+    }
+    [left, top, right, bottom]
+}
 
 /// Keep a window of `size` completely inside `area`; one larger than the
 /// area starts at its top left.
@@ -4149,6 +4285,13 @@ fn clamp_to_area(area: PhysicalRect, position: (f64, f64), size: (f64, f64)) -> 
         position.0.min(area.2 - size.0).max(area.0),
         position.1.min(area.3 - size.1).max(area.1),
     )
+}
+
+/// A click or a key press waits for the thread of the main window.
+fn input_is_waiting() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetQueueStatus, QS_KEY, QS_MOUSEBUTTON};
+    let wanted = QS_KEY | QS_MOUSEBUTTON;
+    unsafe { (GetQueueStatus(wanted) >> 16) & wanted != 0 }
 }
 
 /// Pointer position in client coordinates, packed for a mouse message.
@@ -4161,9 +4304,38 @@ fn lparam_of_cursor(hwnd: windows_sys::Win32::Foundation::HWND) -> isize {
     (point.x as u16 as u32 | (point.y as u16 as u32) << 16) as isize
 }
 
-/// Runs inside the weather window's own message handling while the user drags
-/// it: keeps it in the work area, moves its blur in the same step instead of
-/// at the next tracking tick, and reports where it was dropped.
+/// Put the blur of the weather window behind its board.
+unsafe fn move_blur_along(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsWindowVisible, SetWindowPos, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+        SWP_NOZORDER,
+    };
+    let backdrop =
+        FLYOUT_BACKDROP_HWND.load(Ordering::SeqCst) as windows_sys::Win32::Foundation::HWND;
+    // The blur of a closed board is hidden, and must stay so.
+    if backdrop.is_null() || IsWindowVisible(backdrop) == 0 {
+        return;
+    }
+    if let Some([left, top, right, bottom]) = glass_target_rect(hwnd) {
+        // Asynchronous: the blur belongs to another thread, and waiting for it
+        // here could stall the drag. Its window cuts off what is too large until
+        // that thread fits the shape.
+        SetWindowPos(
+            backdrop,
+            std::ptr::null_mut(),
+            left,
+            top,
+            right - left,
+            bottom - top,
+            SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER,
+        );
+    }
+}
+
+/// Runs inside the weather window's own message handling. While the user moves
+/// it or drags one of its edges, this keeps it in the work area and not too
+/// small, changes its blur in the same step instead of at the next tracking
+/// tick, and reports where it was dropped.
 unsafe extern "system" fn main_drag_proc(
     hwnd: windows_sys::Win32::Foundation::HWND,
     message: u32,
@@ -4176,25 +4348,132 @@ unsafe extern "system" fn main_drag_proc(
     use windows_sys::Win32::UI::{
         Shell::DefSubclassProc,
         WindowsAndMessaging::{
-            GetWindowRect, PostMessageW, SetWindowPos, HTCAPTION, SWP_ASYNCWINDOWPOS,
-            SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, WM_ENTERSIZEMOVE,
-            WM_EXITSIZEMOVE, WM_LBUTTONUP, WM_MOVING, WM_NCLBUTTONDOWN, WM_WINDOWPOSCHANGED,
+            GetWindowLongPtrW, GetWindowRect, LoadCursorW, PostMessageW, SetCursor,
+            SetWindowLongPtrW, SetWindowPos, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+            HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_SIZENESW, IDC_SIZENS,
+            IDC_SIZENWSE, IDC_SIZEWE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+            SWP_NOZORDER, WINDOWPOS, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_LBUTTONUP, WM_MOVING,
+            WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETCURSOR, WM_SIZING, WM_WINDOWPOSCHANGED,
+            WS_THICKFRAME,
         },
     };
 
     /// Where the running drag started.
-    static STARTED_AT: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+    static STARTED_AT: Mutex<Option<[i32; 4]>> = Mutex::new(None);
     let started_at = || {
         STARTED_AT
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
-    let corner = || {
+    let place = || {
         let mut rect: RECT = std::mem::zeroed();
-        (GetWindowRect(hwnd, &mut rect) != 0).then_some((rect.left, rect.top))
+        (GetWindowRect(hwnd, &mut rect) != 0).then_some([
+            rect.left,
+            rect.top,
+            rect.right,
+            rect.bottom,
+        ])
     };
+    let scale = || windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as f64 / 96.0;
 
     match message {
+        MAIN_PLACE_MESSAGE => {
+            let rect = MAIN_PLACE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(([left, top, right, bottom], card)) = rect {
+                let size = [right - left, bottom - top];
+                let old = place();
+                let before = old.map(|rect| [rect[2] - rect[0], rect[3] - rect[1]]);
+                let gliding = card != size;
+                *MAIN_CARD
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    gliding.then_some((hwnd as usize, card));
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    left,
+                    top,
+                    right - left,
+                    bottom - top,
+                    SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER,
+                );
+                if old == Some([left, top, right, bottom]) {
+                    // Windows tells nothing about a window that stays, but the
+                    // board in it may have another size.
+                    move_blur_along(hwnd);
+                }
+                if gliding && before == Some(size) {
+                    // The next step starts with the next picture of the screen,
+                    // so that nothing painted for it waits in a queue while the
+                    // window has already moved.
+                    windows_sys::Win32::Graphics::Dwm::DwmFlush();
+                }
+            }
+            return 0;
+        }
+        WM_NCHITTEST if MAIN_SIZABLE.load(Ordering::SeqCst) => {
+            let point = (lparam as i16 as i32, (lparam >> 16) as i16 as i32);
+            let grip = glass_target_rect(hwnd).and_then(|[left, top, right, bottom]| {
+                edge_grip(
+                    (right - left, bottom - top),
+                    (point.0 - left, point.1 - top),
+                    scale(),
+                )
+            });
+            if let Some(grip) = grip {
+                return grip as isize;
+            }
+        }
+        WM_SETCURSOR => {
+            let cursor = match lparam as u16 as u32 {
+                HTLEFT | HTRIGHT => IDC_SIZEWE,
+                HTTOP | HTBOTTOM => IDC_SIZENS,
+                HTTOPLEFT | HTBOTTOMRIGHT => IDC_SIZENWSE,
+                HTTOPRIGHT | HTBOTTOMLEFT => IDC_SIZENESW,
+                _ => return DefSubclassProc(hwnd, message, wparam, lparam),
+            };
+            SetCursor(LoadCursorW(std::ptr::null_mut(), cursor));
+            return 1;
+        }
+        WM_NCLBUTTONDOWN if (HTLEFT as usize..=HTBOTTOMRIGHT as usize).contains(&wparam) => {
+            // Windows only sizes windows of this style. It is taken away again
+            // as soon as the edge is released: with it, the board could also be
+            // snapped to the edges of the screen behind the back of the app.
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style | WS_THICKFRAME as isize);
+            let result = DefSubclassProc(hwnd, message, wparam, lparam);
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_THICKFRAME as isize));
+            return result;
+        }
+        WM_SIZING => {
+            let result = DefSubclassProc(hwnd, message, wparam, lparam);
+            let rect = &mut *(lparam as *mut RECT);
+            let middle = |[left, top, right, bottom]: [i32; 4]| {
+                ((left + right) as f64 / 2.0, (top + bottom) as f64 / 2.0)
+            };
+            let area = place()
+                .map(middle)
+                .and_then(|(x, y)| monitor_work_area_physical(x, y));
+            let Some((left, top, right, bottom)) = area else {
+                return result;
+            };
+            let least = |points: f64, room: f64| (points * scale()).min(room).round() as i32;
+            let sized = sized_rect(
+                [rect.left, rect.top, rect.right, rect.bottom],
+                wparam as u32,
+                [left, top, right, bottom].map(|edge| edge as i32),
+                (
+                    least(WINDOW_MIN_SIZE.0, right - left),
+                    least(WINDOW_MIN_SIZE.1, bottom - top),
+                ),
+            );
+            [rect.left, rect.top, rect.right, rect.bottom] = sized;
+            return 1;
+        }
         WM_NCLBUTTONDOWN if wparam == HTCAPTION as usize => {
             // Returns when the drag, or a mere click, is over. The move loop
             // swallowed the release, so egui has to be told.
@@ -4202,7 +4481,10 @@ unsafe extern "system" fn main_drag_proc(
             PostMessageW(hwnd, WM_LBUTTONUP, 0, lparam_of_cursor(hwnd));
             return result;
         }
-        WM_ENTERSIZEMOVE => *started_at() = corner(),
+        WM_ENTERSIZEMOVE => {
+            *started_at() = place();
+            MAIN_IN_HAND.store(true, Ordering::SeqCst);
+        }
         WM_MOVING => {
             let result = DefSubclassProc(hwnd, message, wparam, lparam);
             let rect = &mut *(lparam as *mut RECT);
@@ -4222,34 +4504,25 @@ unsafe extern "system" fn main_drag_proc(
             }
             return result;
         }
-        WM_WINDOWPOSCHANGED if started_at().is_some() => {
-            let backdrop = FLYOUT_BACKDROP_HWND.load(Ordering::SeqCst);
-            if let (Some((x, y)), true) = (corner(), backdrop != 0) {
-                // Asynchronous: the blur belongs to another thread, and
-                // waiting for it here could stall the drag.
-                SetWindowPos(
-                    backdrop as windows_sys::Win32::Foundation::HWND,
-                    std::ptr::null_mut(),
-                    x,
-                    y,
-                    0,
-                    0,
-                    SWP_ASYNCWINDOWPOS
-                        | SWP_NOACTIVATE
-                        | SWP_NOOWNERZORDER
-                        | SWP_NOSIZE
-                        | SWP_NOZORDER,
-                );
+        WM_WINDOWPOSCHANGED => {
+            const SAME_PLACE: u32 = SWP_NOMOVE | SWP_NOSIZE;
+            let changed = (*(lparam as *const WINDOWPOS)).flags & SAME_PLACE != SAME_PLACE;
+            if changed {
+                move_blur_along(hwnd);
             }
         }
         WM_EXITSIZEMOVE => {
+            MAIN_IN_HAND.store(false, Ordering::SeqCst);
             let started = started_at().take();
-            let dropped = corner();
             // A click without movement leaves the window where it was.
-            if dropped.is_some() && dropped != started {
-                *MAIN_DROPPED_AT
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = dropped;
+            if let (Some(from), Some(to)) = (started, place()) {
+                let size = |rect: [i32; 4]| (rect[2] - rect[0], rect[3] - rect[1]);
+                if from != to {
+                    *MAIN_DROPPED_AT
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some((to, size(from) != size(to)));
+                }
             }
         }
         _ => {}
@@ -4429,11 +4702,6 @@ fn hide_backdrop_window(surface: GlassSurface, state: &mut BackdropState) {
             }
         }
     }
-    if surface == GlassSurface::Settings {
-        // Showing the window takes effect before a new opacity does, so the
-        // next opening must start from a transparent one.
-        set_backdrop_opacity(state, 0.0);
-    }
 }
 
 /// Bring one backdrop in line with its target. Reads the native state and
@@ -4485,7 +4753,6 @@ fn track_backdrop(
             }
         }
     }
-    set_backdrop_opacity(state, backdrop_opacity(surface));
     let Some(window) = state.window.as_ref() else {
         return;
     };
@@ -4692,42 +4959,6 @@ fn host_backdrop_thread(receiver: Receiver<BackdropCommand>) {
     drop(controller);
 }
 
-/// Get the still hidden Settings window ready for its first showing: no
-/// white background, and no Windows open/close animation, which would move
-/// the content but not the separate blur window. True once the window exists.
-fn prepare_settings_window() -> bool {
-    use windows_sys::Win32::{
-        Graphics::{
-            Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED},
-            Gdi::{GetStockObject, BLACK_BRUSH},
-        },
-        UI::WindowsAndMessaging::{GetClassLongPtrW, SetClassLongPtrW, GCLP_HBRBACKGROUND},
-    };
-
-    static PREPARED: AtomicUsize = AtomicUsize::new(0);
-    let Some(hwnd) = find_window_by_title(SETTINGS_TITLE) else {
-        return false;
-    };
-    if PREPARED.swap(hwnd as usize, Ordering::SeqCst) != hwnd as usize {
-        set_window_icon(hwnd);
-        unsafe {
-            // Black is transparent here, see `ensure_no_activate`.
-            let black_brush = GetStockObject(BLACK_BRUSH) as isize;
-            if GetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND) != black_brush as usize {
-                SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, black_brush);
-            }
-            let disabled = 1i32;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_TRANSITIONS_FORCEDISABLED as u32,
-                &disabled as *const i32 as *const std::ffi::c_void,
-                std::mem::size_of::<i32>() as u32,
-            );
-        }
-    }
-    true
-}
-
 fn apply_liquid_glass_native(
     title: &'static str,
     state: &GlassNativeState,
@@ -4851,6 +5082,24 @@ fn taskbar_uses_light_theme() -> Option<bool> {
 /// The Windows "Transparency effects" switch; on when the value is missing.
 fn windows_transparency_enabled() -> bool {
     personalize_dword("EnableTransparency") != Some(0)
+}
+
+/// "Animation effects" in the Windows accessibility settings. On when it
+/// cannot be read.
+fn windows_animations_enabled() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION,
+    };
+    let mut enabled: windows_sys::Win32::Foundation::BOOL = 1;
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut enabled as *mut windows_sys::Win32::Foundation::BOOL).cast(),
+            0,
+        )
+    };
+    read == 0 || enabled != 0
 }
 
 fn personalize_dword(name: &str) -> Option<u32> {
@@ -5468,7 +5717,13 @@ fn tray_icon_size() -> i32 {
 /// Why there is no temperature to show.
 fn tray_status(settings: &Settings, failed: bool) -> &'static str {
     let language = &settings.language;
-    if !settings.has_location() {
+    if !settings.has_location() && settings.board_style != "classic" {
+        tr(
+            language,
+            "Thêm một thành phố ở bảng Thành phố.",
+            "Add a city in the Cities panel.",
+        )
+    } else if !settings.has_location() {
         tr(
             language,
             "Chọn một thành phố trong Cài đặt.",
@@ -6261,71 +6516,16 @@ fn clamp_card_top(work_area: (f64, f64, f64, f64), top: f64, height: f64) -> f64
     top.clamp(highest, lowest)
 }
 
-/// Top left corners of the main window and of the Settings card beside it,
-/// top edges aligned. The main window stays centred, or where the user
-/// `dragged` it, while Settings fits on one side. Otherwise a centred window
-/// moves together with Settings as one centred group, and a dragged one makes
-/// just enough room on the nearer side. `settings_size.1` is the height kept
-/// free for results and messages.
-fn main_and_settings_positions(
-    work_area: (f64, f64, f64, f64),
-    dragged: Option<(f64, f64)>,
-    main_size: (f64, f64),
-    settings_size: (f64, f64),
-) -> ((f64, f64), (f64, f64)) {
-    let (mut main_x, main_y) = dragged.unwrap_or_else(|| centered_position(work_area, main_size));
-    let main = (main_x, main_y, main_size.0, main_size.1);
-    let settings_y = clamp_card_top(work_area, main_y, settings_size.1);
-    let beside = beside_main(work_area, main, settings_size.0).next();
-    let settings_x = beside.unwrap_or_else(|| {
-        if dragged.is_some() {
-            let settings_right = work_area.2 - WORK_AREA_MARGIN - settings_size.0;
-            let settings_left = work_area.0 + WORK_AREA_MARGIN;
-            let nearest = [
-                (settings_right - BESIDE_GAP - main_size.0, settings_right),
-                (settings_left + settings_size.0 + BESIDE_GAP, settings_left),
-            ]
-            .into_iter()
-            .filter(|(x, _)| *x >= work_area.0 && x + main_size.0 <= work_area.2)
-            .min_by(|a, b| (a.0 - main_x).abs().total_cmp(&(b.0 - main_x).abs()));
-            if let Some((x, settings_x)) = nearest {
-                main_x = x;
-                return settings_x;
-            }
-        }
-        let group = main_size.0 + BESIDE_GAP + settings_size.0;
-        let free = work_area.2 - work_area.0 - group;
-        if free >= WORK_AREA_MARGIN * 2.0 {
-            main_x = work_area.0 + free / 2.0;
-            main_x + main_size.0 + BESIDE_GAP
-        } else {
-            // Too narrow for both: as far apart as possible, Settings on top.
-            main_x = (work_area.0 + WORK_AREA_MARGIN)
-                .min(work_area.2 - main_size.0)
-                .max(work_area.0);
-            (work_area.2 - WORK_AREA_MARGIN - settings_size.0).max(work_area.0)
-        }
-    });
-    ((main_x, main_y), (settings_x, settings_y))
-}
-
 /// Top left corner of the menu card beside the open main window: right side
-/// first, bottom edges aligned because the pointer comes from the taskbar.
-/// A side taken by Settings is used only when the other has no room. None
+/// first, bottom edges aligned because the pointer comes from the taskbar. None
 /// when the menu fits on neither side.
 fn menu_beside_main(
     work_area: (f64, f64, f64, f64),
     main: CardRect,
-    settings: Option<CardRect>,
     size: (f64, f64),
 ) -> Option<(f64, f64)> {
     let y = clamp_card_top(work_area, main.1 + main.3 - size.1, size.1);
-    let free =
-        |x: &f64| settings.is_none_or(|settings| !cards_overlap((*x, y, size.0, size.1), settings));
-    beside_main(work_area, main, size.0)
-        .find(free)
-        .or_else(|| beside_main(work_area, main, size.0).next())
-        .map(|x| (x, y))
+    beside_main(work_area, main, size.0).next().map(|x| (x, y))
 }
 
 /// Top left corner of the menu card while the hover popup stays open: beside
@@ -6337,7 +6537,6 @@ fn menu_beside_popup(
     work_area: (f64, f64, f64, f64),
     popup: CardRect,
     main: Option<CardRect>,
-    settings: Option<CardRect>,
     size: (f64, f64),
 ) -> Option<(f64, f64)> {
     let fits = |x: f64| {
@@ -6367,8 +6566,7 @@ fn menu_beside_popup(
     places.retain(|place| clear(place, Some(popup)));
     places
         .iter()
-        .find(|place| clear(place, main) && clear(place, settings))
-        .or_else(|| places.iter().find(|place| clear(place, main)))
+        .find(|place| clear(place, main))
         .or_else(|| places.first())
         .copied()
 }
@@ -6383,6 +6581,22 @@ enum UpdateEvent {
     /// The new version runs and waits for this process to exit, or did not
     /// start and the old one is in place again.
     Replaced(std::result::Result<(), UpdateError>),
+}
+
+/// Work area of the main window's monitor and the place of the window there, in
+/// points.
+struct MainHome {
+    work_area: (f64, f64, f64, f64),
+    /// None as long as the user has not moved it.
+    corner: Option<(f64, f64)>,
+    size: (f64, f64),
+}
+
+impl MainHome {
+    fn position(&self) -> (f64, f64) {
+        self.corner
+            .unwrap_or_else(|| centered_position(self.work_area, self.size))
+    }
 }
 
 struct App {
@@ -6404,14 +6618,23 @@ struct App {
     update_cleanup_started: bool,
     refresh_rx: Receiver<(u64, Result<WeatherSnapshot>, Option<String>)>,
     refresh_tx: Sender<(u64, Result<WeatherSnapshot>, Option<String>)>,
+    /// The request whose answer will be shown. The others only fill the caches.
     refresh_generation: u64,
+    /// Number of the last request.
+    refresh_count: u64,
+    /// All requests without an answer, also those for cities shown before.
+    refreshes: Vec<RunningRefresh>,
+    /// Weather of the saved cities that are not shown, by their cache file, so
+    /// that going to one of them does not wait for the disk.
+    known_weather: HashMap<PathBuf, WeatherSnapshot>,
+    caches_rx: Receiver<(PathBuf, WeatherSnapshot)>,
+    caches_tx: Sender<(PathBuf, WeatherSnapshot)>,
     refresh_in_flight: bool,
     refresh_pending: bool,
     last_refresh_attempt: Option<Instant>,
     last_settings_check: Instant,
     command_rx: Receiver<AppCommand>,
     command_tx: Sender<AppCommand>,
-    shared: Arc<SharedState>,
     taskbar_light_theme: bool,
     last_taskbar_theme_check: Instant,
     /// Last theme choice applied (saved, or the Settings draft while it is
@@ -6434,25 +6657,28 @@ struct App {
     context_menu_open_tick_ms: Arc<AtomicU64>,
     context_menu_was_open: bool,
     last_left_click_sequence: u64,
-    settings_editor: Arc<Mutex<SettingsEditor>>,
-    /// Where Settings was last placed; kept so it does not move by itself.
-    settings_position: Option<egui::Pos2>,
-    settings_was_open: bool,
     about_open: Arc<AtomicBool>,
     about_position: Option<egui::Pos2>,
     about_focus_pending: bool,
-    /// Settings should come to the front once its window is on screen, see
-    /// `focus_pending_settings`.
-    settings_focus_pending: Option<Instant>,
-    /// Top left corner of the open main window, in points.
+    /// Top left corner of the open main window, in points, and its size.
     main_position: (f64, f64),
-    /// Where the user dragged the main window in this session, in physical
-    /// pixels. It opens in the middle of the screen until then.
-    main_dragged_to: Option<(f64, f64)>,
+    main_size: (f64, f64),
+    /// Where the user left the main window. Maximizing does not change it.
+    main_place: BoardPlace,
+    place_path: PathBuf,
+    /// The board fills the work area. It stays so when it is hidden and shown
+    /// again, but not after a restart.
+    maximized: bool,
+    /// Rounding of the open main window.
+    main_radius: f64,
+    /// The window is on its way to `main_position`, `main_size` and
+    /// `main_radius`, in this order.
+    main_glide: Option<motion::Glide<5>>,
+    /// Frame timing of the running glide: start, frames, last, worst gap.
+    main_glide_stats: Option<(f64, u32, f64, f64)>,
     /// The open city dropdown: `[x, y, width, height]` in points and when it
     /// was opened.
     city_menu: Option<([f32; 4], u64)>,
-    settings_action_tx: Sender<SettingsAction>,
     settings_action_rx: Receiver<SettingsAction>,
     settings_event_tx: Sender<SettingsEvent>,
     settings_event_rx: Receiver<SettingsEvent>,
@@ -6466,6 +6692,35 @@ struct App {
     minimized: bool,
     visible_since: Instant,
     status_message: String,
+    /// Open tool panel of the circle board. Never saved.
+    tools: board::BoardState,
+    /// What is being edited in its Settings and Cities panels.
+    board_editors: board::BoardEditors,
+}
+
+/// A request for the weather that has no answer yet.
+struct RunningRefresh {
+    generation: u64,
+    /// What it was asked with.
+    settings: Settings,
+    started: Instant,
+}
+
+impl RunningRefresh {
+    /// Longer than any request takes.
+    const LIMIT: Duration = Duration::from_secs(60);
+
+    /// Whether its answer is what these settings would ask for as well.
+    fn answers(&self, settings: &Settings) -> bool {
+        let asked = |settings: &Settings| {
+            (
+                settings.shown_city(),
+                settings.temperature_unit.clone(),
+                settings.language.clone(),
+            )
+        };
+        self.started.elapsed() < Self::LIMIT && asked(&self.settings) == asked(settings)
+    }
 }
 
 impl App {
@@ -6489,33 +6744,25 @@ impl App {
                 ),
             }
         }
-        let snapshot = load_city_cache(&paths.cache, &settings);
-        let (refresh_tx, refresh_rx) = mpsc::channel();
-        let (command_tx, command_rx) = mpsc::channel();
-        let (settings_action_tx, settings_action_rx) = mpsc::channel();
-        let (settings_event_tx, settings_event_rx) = mpsc::channel();
-        let (names_tx, names_rx) = mpsc::channel();
-        let (update_tx, update_rx) = mpsc::channel();
-        let shared = Arc::new(SharedState::default());
-        let settings_editor = Arc::new(Mutex::new(SettingsEditor::default()));
-        let taskbar_light_theme = taskbar_uses_light_theme().unwrap_or(false);
-        let (accent, accent_inactive) = windows_accent_colors();
-        let applied_appearance = (theme_is_light(&settings.theme), accent, accent_inactive);
+        let mut app = Self::assemble(paths, settings, settings_modified, settings_load.warning);
         set_ui_appearance(
-            applied_appearance.0,
-            applied_appearance.1,
-            applied_appearance.2,
+            app.applied_appearance.0,
+            app.applied_appearance.1,
+            app.applied_appearance.2,
         );
-        let applied_theme_choice = settings.theme.clone();
         set_tray_look(tray_look(
-            &settings,
-            snapshot.as_ref(),
+            &app.settings,
+            app.snapshot.as_ref(),
             false,
-            taskbar_light_theme,
+            app.taskbar_light_theme,
         ));
-        spawn_tray_icon(cc.egui_ctx.clone(), command_tx.clone(), paths.log.clone());
+        spawn_tray_icon(
+            cc.egui_ctx.clone(),
+            app.command_tx.clone(),
+            app.log_path.clone(),
+        );
         spawn_wake_pump(cc.egui_ctx.clone());
-        spawn_left_click_hook(paths.log.clone());
+        spawn_left_click_hook(app.log_path.clone());
         // Deliberately do not hide the root viewport. It is a 1x1 off-screen
         // host while the flyout is closed; hiding it can stop App::update(),
         // which then removes deferred child viewports and strands widget
@@ -6525,6 +6772,52 @@ impl App {
         cc.egui_ctx
             .request_repaint_after(Duration::from_millis(250));
 
+        // Do not wait for the first update(): a hidden eframe window may not
+        // produce one promptly.
+        append_log(
+            &app.log_path,
+            "app startup: host window active; flyout initially closed",
+        );
+        app.start_refresh(&cc.egui_ctx);
+        app.read_caches();
+        app
+    }
+
+    /// Get the weather of all saved cities ready.
+    fn read_caches(&self) {
+        let cities = self.settings.cities.iter();
+        let paths: Vec<_> = cities
+            .map(|city| city_cache_path(&self.cache_path, city))
+            .collect();
+        let tx = self.caches_tx.clone();
+        std::thread::spawn(move || {
+            for path in paths {
+                if let Some(weather) = load_cache(&path) {
+                    let _ = tx.send((path, weather));
+                }
+            }
+        });
+    }
+
+    /// The state at the start, without the tray icon, threads and network.
+    fn assemble(
+        paths: AppPaths,
+        settings: Settings,
+        settings_modified: Option<SystemTime>,
+        settings_warning: Option<String>,
+    ) -> Self {
+        let snapshot = load_city_cache(&paths.cache, &settings);
+        let (refresh_tx, refresh_rx) = mpsc::channel();
+        let (command_tx, command_rx) = mpsc::channel();
+        let (settings_action_tx, settings_action_rx) = mpsc::channel();
+        let (settings_event_tx, settings_event_rx) = mpsc::channel();
+        let (names_tx, names_rx) = mpsc::channel();
+        let (caches_tx, caches_rx) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
+        let taskbar_light_theme = taskbar_uses_light_theme().unwrap_or(false);
+        let (accent, accent_inactive) = windows_accent_colors();
+        let applied_appearance = (theme_is_light(&settings.theme), accent, accent_inactive);
+        let applied_theme_choice = settings.theme.clone();
         let status_message = if snapshot.is_some() {
             tr(
                 &settings.language,
@@ -6540,19 +6833,14 @@ impl App {
             )
             .into()
         } else {
-            tr(
-                &settings.language,
-                "Chọn một thành phố trong Cài đặt để bắt đầu.",
-                "Choose a city in Settings to get started.",
-            )
-            .into()
+            tray_status(&settings, false).into()
         };
 
-        let mut app = Self {
+        Self {
             settings,
             settings_path: paths.settings,
             settings_modified,
-            settings_warning: settings_load.warning,
+            settings_warning,
             cache_path: paths.cache,
             log_path: paths.log,
             snapshot,
@@ -6567,13 +6855,17 @@ impl App {
             refresh_rx,
             refresh_tx,
             refresh_generation: 0,
+            refresh_count: 0,
+            refreshes: Vec::new(),
+            known_weather: HashMap::new(),
+            caches_rx,
+            caches_tx,
             refresh_in_flight: false,
             refresh_pending: false,
             last_refresh_attempt: None,
             last_settings_check: Instant::now(),
             command_rx,
             command_tx,
-            shared,
             taskbar_light_theme,
             last_taskbar_theme_check: Instant::now(),
             applied_theme_choice,
@@ -6589,17 +6881,19 @@ impl App {
             context_menu_open_tick_ms: Arc::new(AtomicU64::new(0)),
             context_menu_was_open: false,
             last_left_click_sequence: LEFT_CLICK_SEQUENCE.load(Ordering::SeqCst),
-            settings_editor,
-            settings_position: None,
-            settings_was_open: false,
             about_open: Arc::new(AtomicBool::new(false)),
             about_position: None,
             about_focus_pending: false,
-            settings_focus_pending: None,
             main_position: (0.0, 0.0),
-            main_dragged_to: None,
+            main_size: (WINDOW_WIDTH as f64, WINDOW_HEIGHT as f64),
+            main_place: BoardPlace::load(&paths.place),
+            place_path: paths.place,
+            maximized: false,
+            main_radius: board_radius(false) as f64,
+            main_glide: None,
+            main_glide_stats: None,
             city_menu: None,
-            settings_action_tx,
+            board_editors: board::BoardEditors::new(settings_action_tx),
             settings_action_rx,
             settings_event_tx,
             settings_event_rx,
@@ -6611,27 +6905,14 @@ impl App {
             minimized: false,
             visible_since: Instant::now(),
             status_message,
-        };
-
-        // Do not wait for the first update(): a hidden eframe window may not
-        // produce one promptly.
-        append_log(
-            &app.log_path,
-            "app startup: host window active; flyout initially closed",
-        );
-        app.start_refresh(&cc.egui_ctx);
-        app
+            tools: board::BoardState::default(),
+        }
     }
 
     fn start_refresh(&mut self, ctx: &egui::Context) {
         if !self.settings.has_location() {
             self.last_refresh_attempt = Some(Instant::now());
-            self.status_message = tr(
-                &self.settings.language,
-                "Chọn một thành phố trong Cài đặt trước khi làm mới.",
-                "Choose a city in Settings before refreshing.",
-            )
-            .into();
+            self.status_message = tray_status(&self.settings, false).into();
             return;
         }
         if self.refresh_in_flight {
@@ -6645,21 +6926,14 @@ impl App {
             return;
         }
 
-        self.refresh_generation = self.refresh_generation.wrapping_add(1);
-        let generation = self.refresh_generation;
-        self.refresh_in_flight = true;
-        self.last_refresh_attempt = Some(Instant::now());
-        self.status_message = if self.snapshot.is_some() {
-            tr(&self.settings.language, "Đang làm mới...", "Refreshing...").into()
-        } else {
-            tr(
-                &self.settings.language,
-                "Đang tải thời tiết...",
-                "Loading weather...",
-            )
-            .into()
-        };
-        self.last_error = None;
+        self.refresh_count = self.refresh_count.wrapping_add(1);
+        let generation = self.refresh_count;
+        self.refreshes.push(RunningRefresh {
+            generation,
+            settings: self.settings.clone(),
+            started: Instant::now(),
+        });
+        self.await_refresh(generation);
 
         let settings = self.settings.clone();
         let tx = self.refresh_tx.clone();
@@ -6670,6 +6944,10 @@ impl App {
             &log_path,
             &format!("refresh #{generation} started for '{}'", settings.city),
         );
+        if cfg!(test) {
+            // Tests do not use the network.
+            return;
+        }
         std::thread::spawn(move || {
             let result = weather::fetch_location(
                 &settings.city,
@@ -6717,6 +6995,24 @@ impl App {
         });
     }
 
+    /// Show the answer of this request once it is there.
+    fn await_refresh(&mut self, generation: u64) {
+        self.refresh_generation = generation;
+        self.refresh_in_flight = true;
+        self.last_refresh_attempt = Some(Instant::now());
+        self.status_message = if self.snapshot.is_some() {
+            tr(&self.settings.language, "Đang làm mới...", "Refreshing...").into()
+        } else {
+            tr(
+                &self.settings.language,
+                "Đang tải thời tiết...",
+                "Loading weather...",
+            )
+            .into()
+        };
+        self.last_error = None;
+    }
+
     fn reload_settings_if_changed(&mut self, ctx: &egui::Context) {
         let modified = fs::metadata(&self.settings_path)
             .and_then(|meta| meta.modified())
@@ -6738,19 +7034,41 @@ impl App {
     /// Switch to new settings: show what is cached for their city and load
     /// its weather. Nothing of the previous city stays on screen.
     fn apply_settings(&mut self, ctx: &egui::Context, settings: Settings) {
+        let cache = |settings: &Settings| city_cache_path(&self.cache_path, &settings.shown_city());
+        let (before, now) = (cache(&self.settings), cache(&settings));
         self.settings = settings;
+        if let Some(weather) = self.snapshot.take() {
+            self.known_weather.insert(before, weather);
+        }
         self.snapshot = self
-            .snapshot
-            .take()
+            .known_weather
+            .remove(&now)
             .filter(|snapshot| self.settings.matches_snapshot(snapshot))
             .or_else(|| load_city_cache(&self.cache_path, &self.settings));
+        let cities = &self.settings.cities;
+        self.known_weather.retain(|path, _| {
+            let mut saved = cities
+                .iter()
+                .map(|city| city_cache_path(&self.cache_path, city));
+            saved.any(|saved| saved == *path)
+        });
         self.last_error = None;
         // A running request may be for the previous city. It still fills that
-        // city's cache, but its result no longer counts here.
-        self.refresh_generation = self.refresh_generation.wrapping_add(1);
+        // city's cache, but its result is not shown here.
+        self.refresh_count = self.refresh_count.wrapping_add(1);
+        self.refresh_generation = self.refresh_count;
         self.refresh_in_flight = false;
         self.refresh_pending = false;
-        self.start_refresh(ctx);
+        let running = self
+            .refreshes
+            .iter()
+            .find(|running| running.answers(&self.settings))
+            .map(|running| running.generation);
+        match running {
+            // Back at a city whose weather is still on its way.
+            Some(generation) => self.await_refresh(generation),
+            None => self.start_refresh(ctx),
+        }
         ctx.request_repaint();
     }
 
@@ -6761,14 +7079,8 @@ impl App {
         if !list.select(city) || list.active == before {
             return;
         }
-        {
-            // An open Settings window must not switch back when it is saved.
-            let mut editor = self
-                .settings_editor
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            editor.draft.list.select(city);
-        }
+        // Open Settings must not switch back when they are saved.
+        self.board_editors.settings.draft.list.select(city);
         let mut settings = self.settings.clone();
         settings.set_city_list(list);
         append_log(&self.log_path, &format!("city selected: '{}'", city.city));
@@ -6819,10 +7131,7 @@ impl App {
             return;
         }
         let missing = {
-            let editor = self
-                .settings_editor
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let editor = &self.board_editors.settings;
             let draft: &[SavedCity] = if editor.open {
                 &editor.draft.list.cities
             } else {
@@ -6869,15 +7178,7 @@ impl App {
             let entry = cities.iter_mut().find(|entry| entry.is_entry(city));
             entry.map(|entry| entry.set_names(names.clone())).is_some()
         };
-        store(
-            &mut self
-                .settings_editor
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .draft
-                .list
-                .cities,
-        );
+        store(&mut self.board_editors.settings.draft.list.cities);
         // Do not write over a file that was just edited by hand.
         self.reload_settings_if_changed(ctx);
         if store(&mut self.settings.cities) {
@@ -6888,7 +7189,6 @@ impl App {
                 .and_then(|metadata| metadata.modified())
                 .ok();
         }
-        ctx.request_repaint_of(settings_viewport_id());
         ctx.request_repaint();
     }
 
@@ -6902,14 +7202,16 @@ impl App {
     fn toggle_city_menu(&mut self, ctx: &egui::Context) {
         if self.city_menu.is_some() {
             self.close_city_menu(ctx);
+        } else if self.settings.cities.is_empty() && !self.saved_as_classic() {
+            self.tools.panel = Some(Tool::Cities);
+            ctx.request_repaint();
         } else if self.settings.cities.is_empty() {
             self.open_settings(ctx);
         } else {
-            let (work_area, _) = self.main_home(ctx);
             let rect = city_menu_rect(
-                work_area,
+                self.main_home(ctx).work_area,
                 self.main_position,
-                flyout_size(work_area),
+                self.main_size,
                 self.settings.cities.len(),
             );
             self.city_menu = Some((rect, monotonic_ms().max(1)));
@@ -6920,10 +7222,6 @@ impl App {
     fn process_commands(&mut self, ctx: &egui::Context) {
         while let Ok(command) = self.command_rx.try_recv() {
             match command {
-                AppCommand::ToggleFlyout { id, show } => {
-                    self.shared.acknowledge(id);
-                    self.set_window_visible(ctx, show);
-                }
                 AppCommand::TrayClick => {
                     // The foreground state was noted before this click made
                     // the taskbar/tray window foreground; see
@@ -7003,33 +7301,6 @@ impl App {
         if self.popup_with_menu.release() {
             append_log(&self.log_path, "Esc; closing hourly popup");
             self.popup_escaped = Some(Instant::now());
-        }
-    }
-
-    /// Focus Settings one frame after it was asked for. eframe runs the
-    /// commands of one frame in viewport id order, the main window always
-    /// last, so focusing both in one frame leaves the main window on top. It
-    /// also drops commands for a window that does not exist yet, which is
-    /// the case the first time Settings opens.
-    fn focus_pending_settings(&mut self, ctx: &egui::Context) {
-        let Some(since) = self.settings_focus_pending else {
-            return;
-        };
-        let showing = {
-            let editor = self
-                .settings_editor
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            editor.open && editor.closing.is_none()
-        };
-        // Give up rather than take the focus back from the user much later.
-        if !showing || since.elapsed() > Duration::from_secs(1) {
-            self.settings_focus_pending = None;
-        } else if visible_window_rect_by_title(SETTINGS_TITLE).is_some() {
-            self.settings_focus_pending = None;
-            ctx.send_viewport_cmd_to(settings_viewport_id(), egui::ViewportCommand::Focus);
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(10));
         }
     }
 
@@ -7131,44 +7402,87 @@ impl App {
         )
     }
 
-    /// Take over the place where the user dropped the main window.
+    /// Take over the place and the size the user gave the main window.
     fn process_main_drag(&mut self, ctx: &egui::Context) {
+        if MAIN_IN_HAND.load(Ordering::SeqCst) {
+            // It would stay behind.
+            self.close_city_menu(ctx);
+        }
         let dropped = MAIN_DROPPED_AT
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        if let Some((x, y)) = dropped {
-            let pixels_per_point = ctx.pixels_per_point().max(0.5) as f64;
-            let (x, y) = (x as f64, y as f64);
-            self.main_dragged_to = Some((x, y));
-            self.main_position = (x / pixels_per_point, y / pixels_per_point);
+        if let Some((rect, sized)) = dropped {
+            self.main_dropped(ctx, rect, sized);
+        }
+    }
+
+    fn main_dropped(&mut self, ctx: &egui::Context, rect: [i32; 4], sized: bool) {
+        if self.maximized {
+            return;
+        }
+        let pixels_per_point = ctx.pixels_per_point().max(0.5) as f64;
+        let [left, top, right, bottom] = rect.map(f64::from);
+        self.main_place.corner = Some((left, top));
+        self.main_position = (left / pixels_per_point, top / pixels_per_point);
+        if sized {
+            self.main_size = (
+                (right - left) / pixels_per_point,
+                (bottom - top) / pixels_per_point,
+            );
+            self.main_place.size = Some(self.main_size);
+        }
+        append_log(
+            &self.log_path,
+            &format!(
+                "weather window dragged to {left}, {top}; size {} x {} points",
+                self.main_size.0.round(),
+                self.main_size.1.round()
+            ),
+        );
+        if let Err(error) = self.main_place.save(&self.place_path) {
             append_log(
                 &self.log_path,
-                &format!("weather window dragged to {x}, {y}"),
+                &format!("window place not saved: {error:#}"),
             );
         }
     }
 
-    /// Work area of the main window's monitor and, once it has been dragged,
-    /// its place there. Clamped again because the taskbar, resolution or
-    /// monitors may have changed since.
-    #[allow(clippy::type_complexity)]
-    fn main_home(&self, ctx: &egui::Context) -> ((f64, f64, f64, f64), Option<(f64, f64)>) {
-        let Some((x, y)) = self.main_dragged_to else {
-            return (self.work_area_points(ctx), None);
-        };
+    /// Where the main window belongs. Fitted to the work area again each time,
+    /// because the taskbar, resolution or monitors may have changed since.
+    fn main_home(&self, ctx: &egui::Context) -> MainHome {
         let pixels_per_point = ctx.pixels_per_point().max(0.5) as f64;
-        let work_area = self.work_area_points_at(
-            ctx,
-            x + WINDOW_WIDTH as f64 * pixels_per_point / 2.0,
-            y + WINDOW_HEIGHT as f64 * pixels_per_point / 2.0,
-        );
-        let position = clamp_to_area(
+        let place = self.main_place;
+        let work_area = match place.corner {
+            Some((x, y)) => {
+                let (width, height) = place
+                    .size
+                    .unwrap_or((WINDOW_WIDTH as f64, WINDOW_HEIGHT as f64));
+                self.work_area_points_at(
+                    ctx,
+                    x + width * pixels_per_point / 2.0,
+                    y + height * pixels_per_point / 2.0,
+                )
+            }
+            None => self.work_area_points(ctx),
+        };
+        if self.maximized {
+            return MainHome {
+                work_area,
+                corner: Some((work_area.0, work_area.1)),
+                size: (work_area.2 - work_area.0, work_area.3 - work_area.1),
+            };
+        }
+        let size = board_size(work_area, place.size);
+        let corner = place.corner.map(|(x, y)| {
+            let corner = (x / pixels_per_point, y / pixels_per_point);
+            clamp_to_area(work_area, corner, size)
+        });
+        MainHome {
             work_area,
-            (x / pixels_per_point, y / pixels_per_point),
-            flyout_size(work_area),
-        );
-        (work_area, Some(position))
+            corner,
+            size,
+        }
     }
 
     /// Work area, in points, of the monitor nearest to a physical point.
@@ -7186,55 +7500,141 @@ impl App {
             .unwrap_or((0.0, 0.0, 1920.0, 1040.0))
     }
 
-    /// Move the open main window, but only when its place really changed.
-    fn move_main_window(&mut self, ctx: &egui::Context, position: (f64, f64)) {
-        if self.main_position != position {
-            self.close_city_menu(ctx);
-            self.main_position = position;
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
-                position.0 as f32,
-                position.1 as f32,
-            )));
+    /// Move and size the open main window, but only when that changes anything.
+    /// It glides there, also when it is still on the way to another place.
+    fn put_main_window(&mut self, ctx: &egui::Context, position: (f64, f64), size: (f64, f64)) {
+        let radius = board_radius(self.maximized) as f64;
+        if (self.main_position, self.main_size, self.main_radius) == (position, size, radius) {
+            return;
+        }
+        self.close_city_menu(ctx);
+        let now = ctx.input(|input| input.time);
+        let from = self.main_shape(now);
+        self.main_position = position;
+        self.main_size = size;
+        self.main_radius = radius;
+        let seconds = if self.main_on_screen() && windows_animations_enabled() {
+            motion::BOARD_SECONDS
+        } else {
+            0.0
+        };
+        let to = [position.0, position.1, size.0, size.1, radius];
+        self.main_glide = Some(motion::Glide::new(from, to, now, seconds));
+        self.step_main_window(ctx);
+    }
+
+    /// Left, top, width, height and rounding of the board at this moment.
+    fn main_shape(&self, now: f64) -> [f64; 5] {
+        let ((left, top), (width, height)) = (self.main_position, self.main_size);
+        self.main_glide
+            .map_or([left, top, width, height, self.main_radius], |glide| {
+                glide.at(now)
+            })
+    }
+
+    /// Where the board is drawn in its window, and its rounding. While it glides
+    /// the window has room for the largest size on the way, and what the board
+    /// does not cover is clear. So each frame shows the board in exactly the
+    /// size it was laid out for, and the window only has to move along.
+    fn main_card(&self, ctx: &egui::Context) -> (egui::Rect, f32) {
+        let window = ctx.viewport_rect();
+        let [_, _, width, height, radius] = self.main_shape(ctx.input(|input| input.time));
+        if self.main_glide.is_none() {
+            return (window, radius as f32);
+        }
+        let pixels_per_point = ctx.pixels_per_point().max(0.5) as f64;
+        let whole = |size: f64| ((size * pixels_per_point).round() / pixels_per_point) as f32;
+        let size = egui::vec2(whole(width), whole(height)).min(window.size());
+        (egui::Rect::from_min_size(window.min, size), radius as f32)
+    }
+
+    /// The next step of a gliding main window, in the frame that draws it.
+    fn step_main_window(&mut self, ctx: &egui::Context) {
+        // A minimized window finishes its way when it comes back.
+        let Some(glide) = self.main_glide.filter(|_| self.main_on_screen()) else {
+            return;
+        };
+        let now = ctx.input(|input| input.time);
+        match &mut self.main_glide_stats {
+            Some((_, frames, last, worst)) => {
+                *frames += 1;
+                *worst = worst.max(now - *last);
+                *last = now;
+            }
+            None => self.main_glide_stats = Some((now, 1, now, 0.0)),
+        }
+        let done = glide.done(now);
+        if !done {
+            ctx.request_repaint();
+            if input_is_waiting() {
+                // Steps are handled before clicks and keys: let those pass.
+                return;
+            }
+        }
+        let pixels_per_point = ctx.pixels_per_point().max(0.5) as f64;
+        let [left, top, width, height] =
+            std::array::from_fn(|index| (glide.at(now)[index] * pixels_per_point).round() as i32);
+        let room = |index: usize| {
+            let size = if done {
+                glide.at(now)[index]
+            } else {
+                glide.largest(index)
+            };
+            (size * pixels_per_point).round() as i32
+        };
+        put_main_window_at([left, top, left + room(2), top + room(3)], [width, height]);
+        if done {
+            if let Some((start, frames, _, worst)) = self.main_glide_stats.take() {
+                append_log(
+                    &self.log_path,
+                    &format!(
+                        "window glide: {frames} frames in {:.0} ms, worst gap {:.0} ms, circle={}",
+                        (now - start) * 1000.0,
+                        worst * 1000.0,
+                        self.circle_board()
+                    ),
+                );
+            }
+            self.main_glide = None;
         }
     }
 
-    /// Settings goes beside the main window, or in the middle of the screen
-    /// when that is closed. An existing viewport keeps its old place, and the
-    /// builder position only matters for the first creation, so the position
-    /// is also sent explicitly.
-    fn place_settings(&mut self, ctx: &egui::Context) {
-        let inset = SETTINGS_INSET as f64;
-        let card_width = SETTINGS_WIDTH as f64 - inset * 2.0;
-        let card = if self.main_on_screen() {
-            let (work_area, dragged) = self.main_home(ctx);
-            let (main, settings) = main_and_settings_positions(
-                work_area,
-                dragged,
-                flyout_size(work_area),
-                (card_width, SETTINGS_OPEN_SLOT_HEIGHT as f64 - inset * 2.0),
-            );
-            self.move_main_window(ctx, main);
-            settings
-        } else {
-            centered_position(
-                self.work_area_points(ctx),
-                (card_width, SETTINGS_COMPACT_HEIGHT as f64 - inset * 2.0),
-            )
-        };
-        let position = egui::pos2((card.0 - inset) as f32, (card.1 - inset) as f32);
-        self.settings_position = Some(position);
-        ctx.send_viewport_cmd_to(
-            settings_viewport_id(),
-            egui::ViewportCommand::OuterPosition(position),
-        );
+    /// Forget a running transition, for a window that is placed otherwise.
+    fn stop_main_window(&mut self) {
+        self.main_glide = None;
+        self.main_radius = board_radius(self.maximized) as f64;
+        MAIN_PLACE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        MAIN_CARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
     }
 
-    /// Bring the main window back to its own place after Settings closed.
+    /// Put the open main window where it belongs.
     fn recenter_main_window(&mut self, ctx: &egui::Context) {
-        let (work_area, dragged) = self.main_home(ctx);
-        let position =
-            dragged.unwrap_or_else(|| centered_position(work_area, flyout_size(work_area)));
-        self.move_main_window(ctx, position);
+        let home = self.main_home(ctx);
+        self.put_main_window(ctx, home.position(), home.size);
+    }
+
+    /// Let the open board fill the work area, or bring it back to the size and
+    /// place it had. The taskbar stays: its button and the tray icon still work.
+    fn set_maximized(&mut self, ctx: &egui::Context, maximized: bool) {
+        if self.maximized == maximized {
+            return;
+        }
+        self.maximized = maximized;
+        append_log(
+            &self.log_path,
+            if maximized {
+                "weather window maximized"
+            } else {
+                "weather window restored"
+            },
+        );
+        self.recenter_main_window(ctx);
     }
 
     /// Place of the hover popup in physical pixels. It must not move while
@@ -7257,33 +7657,20 @@ impl App {
         let size = (CONTEXT_MENU_WIDTH as f64, CONTEXT_MENU_HEIGHT as f64);
         let card = (size.0 - inset * 2.0, size.1 - inset * 2.0);
         let work_area = self.work_area_points(ctx);
-        let (main_area, _) = self.main_home(ctx);
-        let main = self.main_on_screen().then(|| {
-            let main_size = flyout_size(main_area);
-            (
-                self.main_position.0,
-                self.main_position.1,
-                main_size.0,
-                main_size.1,
-            )
-        });
-        let settings_inset = SETTINGS_INSET as f64;
-        let settings =
-            visible_window_rect_by_title(SETTINGS_TITLE).map(|(left, top, right, bottom)| {
-                (
-                    left / pixels_per_point + settings_inset,
-                    top / pixels_per_point + settings_inset,
-                    (right - left) / pixels_per_point - settings_inset * 2.0,
-                    (bottom - top) / pixels_per_point - settings_inset * 2.0,
-                )
-            });
+        let main_area = self.main_home(ctx).work_area;
+        let main = self.main_on_screen().then_some((
+            self.main_position.0,
+            self.main_position.1,
+            self.main_size.0,
+            self.main_size.1,
+        ));
         let place = if self.hourly_popup_open() {
             let [x, y, width, height] = self
                 .place_hourly_popup(pixels_per_point)
                 .map(|value| value / pixels_per_point);
-            menu_beside_popup(work_area, (x, y, width, height), main, settings, card)
+            menu_beside_popup(work_area, (x, y, width, height), main, card)
         } else {
-            main.and_then(|main| menu_beside_main(main_area, main, settings, card))
+            main.and_then(|main| menu_beside_main(main_area, main, card))
         };
         if let Some((x, y)) = place {
             return [x - inset, y - inset, size.0, size.1]
@@ -7297,150 +7684,24 @@ impl App {
         )
     }
 
+    /// Settings are a part of the board in both styles. A closed board opens with
+    /// them, in its first frame.
     fn open_settings(&mut self, ctx: &egui::Context) {
         self.close_city_menu(ctx);
-        self.place_settings(ctx);
-        self.settings_focus_pending = Some(Instant::now());
-        let mut editor = self
-            .settings_editor
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if editor.open && editor.closing.is_none() {
-            ctx.send_viewport_cmd_to(
-                settings_viewport_id(),
-                egui::ViewportCommand::WindowLevel(egui::viewport::WindowLevel::Normal),
-            );
-            ctx.send_viewport_cmd_to(settings_viewport_id(), egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd_to(settings_viewport_id(), egui::ViewportCommand::Focus);
-            return;
+        if self.main_on_screen() {
+            self.raise_weather_window(ctx);
+        } else {
+            self.set_window_visible(ctx, true);
         }
-
-        editor.search_debounce_since = None;
-        editor.search_generation = editor.search_generation.wrapping_add(1);
-        if editor.busy == Some(SettingsBusy::Searching) {
-            editor.busy = None;
-        }
-        editor.draft = SettingsDraft {
-            list: self.settings.city_list(),
-            start_with_windows: startup_enabled(),
-            language: self.settings.language.clone(),
-            temperature_unit: self.settings.temperature_unit.clone(),
-            theme: self.settings.theme.clone(),
-        };
-        editor.search_query.clear();
-        editor.reveal_city = Some(editor.draft.list.active);
-        editor.results.clear();
-        editor.begin_open();
-        editor.fitted_height = 0.0;
-        if editor.busy.is_none() {
-            editor.status.clear();
-            editor.status_is_error = false;
-        }
-        drop(editor);
-        // The window may still exist, hidden, from the last time.
-        ctx.send_viewport_cmd_to(
-            settings_viewport_id(),
-            egui::ViewportCommand::WindowLevel(egui::viewport::WindowLevel::Normal),
-        );
-        ctx.send_viewport_cmd_to(settings_viewport_id(), egui::ViewportCommand::Focus);
-        ctx.request_repaint_of(settings_viewport_id());
+        self.tools.panel = Some(Tool::Settings);
         ctx.request_repaint();
-    }
-
-    /// The Settings window is created hidden on first use and afterwards only
-    /// hidden and shown. Creating it visible, or destroying it with content
-    /// still on it, flashed.
-    fn show_settings_window(&self, ctx: &egui::Context) {
-        let open = {
-            let mut editor = self
-                .settings_editor
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if editor
-                .closing
-                .is_some_and(|since| since.elapsed() > SETTINGS_CLOSE_TIMEOUT)
-            {
-                editor.finish_close();
-                publish_settings_opacity(0.0);
-            }
-            editor.open
-        };
-        let created = prepare_settings_window();
-        if !open && !created {
-            return;
-        }
-        if open && !created {
-            ctx.request_repaint_after(Duration::from_millis(10));
-        }
-
-        let mut viewport = egui::ViewportBuilder::default()
-            .with_title(SETTINGS_TITLE)
-            .with_inner_size([SETTINGS_WIDTH, SETTINGS_COMPACT_HEIGHT])
-            .with_resizable(false)
-            .with_decorations(false)
-            .with_transparent(true)
-            .with_taskbar(true)
-            // A normal window like the weather window: clicking another app
-            // pushes both behind it instead of leaving Settings in front.
-            // `focus_pending_settings` brings it above the board when the two
-            // overlap.
-            .with_window_level(egui::viewport::WindowLevel::Normal)
-            .with_visible(open && created);
-        if let Some(position) = self.settings_position {
-            viewport = viewport.with_position(position);
-        }
-        let editor_state = Arc::clone(&self.settings_editor);
-        let action_tx = self.settings_action_tx.clone();
-        ctx.show_viewport_deferred(settings_viewport_id(), viewport, move |settings_ctx, _| {
-            let mut editor = editor_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !editor.open {
-                // Hidden: leave a transparent frame for the next opening.
-                return;
-            }
-            if settings_ctx.input(|input| input.viewport().close_requested()) {
-                editor.begin_close();
-            }
-            let now = settings_ctx.input(|input| input.time);
-            let showing = editor.closing.is_none();
-            let level = editor.fade.step(showing, now);
-            publish_settings_opacity(level);
-            if !showing && level == 0.0 {
-                // This frame is empty; the main window then hides Settings
-                // and its blur, in whichever order Windows does it.
-                editor.finish_close();
-                drop(editor);
-                settings_ctx.request_repaint_of(egui::ViewportId::ROOT);
-                wake_app_window();
-                return;
-            }
-
-            apply_liquid_glass_native(
-                SETTINGS_TITLE,
-                &SETTINGS_GLASS_NATIVE,
-                settings_ctx.pixels_per_point(),
-                [SETTINGS_INSET, SETTINGS_INSET],
-                22.0,
-            );
-            let glass = glass_level(settings_ctx, GlassSurface::Settings);
-            let height = settings_panel(settings_ctx, &mut editor, &action_tx, glass);
-            if editor.closing.is_none() {
-                fit_settings_window(settings_ctx, &mut editor, height);
-            }
-            if editor.closing.is_some() || level < 1.0 {
-                // Not back to back: that would hold up the main window, see
-                // `settings_spinner`. egui subtracts its predicted frame time
-                // of 16.7 ms, so this leaves a pause of about 4 ms.
-                settings_ctx.request_repaint_after(Duration::from_millis(21));
-            }
-        });
     }
 
     fn process_settings_actions(&mut self, ctx: &egui::Context) {
         while let Ok(action) = self.settings_action_rx.try_recv() {
             match action {
                 SettingsAction::SearchCities {
+                    place,
                     query,
                     generation,
                     language,
@@ -7450,89 +7711,188 @@ impl App {
                     std::thread::spawn(move || {
                         let result = weather::search_cities(&query, &language)
                             .map_err(|error| format!("{error:#}"));
-                        let _ = tx.send(SettingsEvent::SearchFinished { generation, result });
+                        let _ = tx.send(SettingsEvent::SearchFinished {
+                            place,
+                            generation,
+                            result,
+                        });
                         repaint_ctx.request_repaint();
                         wake_app_window();
                     });
                 }
-                SettingsAction::UseLocation { access, language } => {
+                SettingsAction::UseLocation {
+                    place,
+                    access,
+                    language,
+                } => {
                     let tx = self.settings_event_tx.clone();
                     let repaint_ctx = ctx.clone();
                     std::thread::spawn(move || {
                         let result = weather::detect_current_location(access, &language)
                             .map_err(|error| format!("{error:#}"));
-                        let _ = tx.send(SettingsEvent::LocationFinished(result));
+                        let _ = tx.send(SettingsEvent::LocationFinished { place, result });
                         repaint_ctx.request_repaint();
                         wake_app_window();
                     });
                 }
                 SettingsAction::Save(draft) => self.save_settings_draft(draft, ctx),
+                SettingsAction::AddCity(city) => self.add_board_city(ctx, city, None),
+                SettingsAction::RemoveCity(city) => self.remove_board_city(ctx, &city),
             }
         }
     }
 
     fn process_settings_events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.settings_event_rx.try_recv() {
-            let mut editor = self
-                .settings_editor
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let lang = editor.draft.language.clone();
             match event {
-                SettingsEvent::SearchFinished { generation, result } => {
-                    if generation != editor.search_generation {
-                        continue;
-                    }
-                    editor.busy = None;
-                    match result {
-                        Ok(results) => {
-                            editor.status = if results.is_empty() {
-                                tr(
-                                    &lang,
-                                    "Không tìm thấy thành phố phù hợp.",
-                                    "No matching cities found.",
-                                )
-                                .into()
-                            } else {
-                                format!(
-                                    "{} {} {}.",
-                                    tr(&lang, "Tìm thấy", "Found"),
-                                    results.len(),
-                                    tr(&lang, "vị trí phù hợp", "matching locations"),
-                                )
-                            };
-                            editor.status_is_error = false;
-                            editor.results = results;
-                        }
-                        Err(error) => {
-                            editor.status = format!(
-                                "{}: {error}",
-                                tr(&lang, "Tìm thành phố thất bại", "City search failed")
-                            );
-                            editor.status_is_error = true;
-                            editor.results.clear();
-                        }
-                    }
-                }
-                SettingsEvent::LocationFinished(Ok(location)) => {
-                    editor.busy = None;
+                SettingsEvent::SearchFinished {
+                    place,
+                    generation,
+                    result,
+                } => self.edit(place, |editor| editor.search_finished(generation, result)),
+                SettingsEvent::LocationFinished {
+                    place,
+                    result: Ok(location),
+                } => {
                     // Without a city name, the status says why.
                     let note = (location.city == UNNAMED_LOCATION).then(|| location.status.clone());
-                    editor.add_city(SavedCity::from_location(&location), note);
+                    let city = SavedCity::from_location(&location);
+                    self.edit(place, |editor| editor.busy = None);
+                    match place {
+                        EditorPlace::Settings => {
+                            self.edit(place, |editor| editor.add_city(city, note));
+                        }
+                        EditorPlace::Cities => self.add_board_city(ctx, city, note),
+                    }
                 }
-                SettingsEvent::LocationFinished(Err(error)) => {
-                    editor.busy = None;
-                    editor.status = error;
-                    editor.status_is_error = true;
-                }
+                SettingsEvent::LocationFinished {
+                    place,
+                    result: Err(error),
+                } => self.edit(place, |editor| editor.fail(error)),
             }
-            ctx.request_repaint_of(settings_viewport_id());
+            ctx.request_repaint();
         }
     }
 
-    fn save_settings_draft(&mut self, draft: SettingsDraft, ctx: &egui::Context) {
+    /// The editor that searches for cities in `place`.
+    fn edit(&mut self, place: EditorPlace, change: impl FnOnce(&mut SettingsEditor)) {
+        match place {
+            EditorPlace::Settings => change(&mut self.board_editors.settings),
+            EditorPlace::Cities => change(&mut self.board_editors.cities),
+        }
+    }
+
+    /// Save a changed city list at once and show its active city. When the
+    /// file cannot be written, nothing changes and the Cities panel says so.
+    fn store_city_list(&mut self, ctx: &egui::Context, list: CityList) -> bool {
+        let (settings, warnings) =
+            match save_city_list(&self.settings, list, &self.settings_path, &self.cache_path) {
+                Ok(saved) => saved,
+                Err(error) => {
+                    append_log(&self.log_path, &format!("settings not saved: {error:#}"));
+                    let status = format!(
+                        "{}: {error:#}",
+                        tr(
+                            &self.settings.language,
+                            "Không lưu được danh sách thành phố",
+                            "Could not save the city list"
+                        )
+                    );
+                    self.board_editors.cities.fail(status);
+                    return false;
+                }
+            };
+        self.settings_modified = fs::metadata(&self.settings_path)
+            .and_then(|metadata| metadata.modified())
+            .ok();
+        self.settings_warning = join_warnings(warnings);
+        if settings.shown_city() == self.settings.shown_city() {
+            // The weather on screen stays as it is.
+            self.settings = settings;
+            ctx.request_repaint();
+        } else {
+            self.apply_settings(ctx, settings);
+        }
+        true
+    }
+
+    /// Add a city found in the Cities panel. It is only
+    /// shown at once when it is the first one.
+    fn add_board_city(&mut self, ctx: &egui::Context, city: SavedCity, note: Option<String>) {
+        // Do not write over a file that was just edited by hand.
+        self.reload_settings_if_changed(ctx);
+        let mut list = self.settings.city_list();
+        let mut added = list.add(city.clone());
+        if added.is_ok() {
+            if !self.store_city_list(ctx, list) {
+                return;
+            }
+            append_log(&self.log_path, &format!("city added: '{}'", city.city));
+            let cities = &self.settings.cities;
+            let Some(index) = cities.iter().position(|saved| saved.same_place(&city)) else {
+                // Unusable, so it was dropped when the settings were cleaned up.
+                let status = tr(
+                    &self.settings.language,
+                    "Không dùng được vị trí này.",
+                    "This place cannot be used.",
+                );
+                self.board_editors.cities.fail(status);
+                return;
+            };
+            added = Ok(index);
+        }
+        let language = &self.settings.language;
+        let next = if self.settings.cities.len() > 1 {
+            tr(language, "Bấm tên để xem.", "Click it to show it.")
+        } else {
+            ""
+        };
+        let labels = city_labels(&self.settings.cities, language);
+        self.board_editors
+            .cities
+            .report_added(labels, added, note, next);
+        ctx.request_repaint();
+    }
+
+    fn remove_board_city(&mut self, ctx: &egui::Context, city: &SavedCity) {
+        self.reload_settings_if_changed(ctx);
+        let mut list = self.settings.city_list();
+        let Some(index) = list.cities.iter().position(|saved| saved.is_entry(city)) else {
+            return;
+        };
+        let label = city_labels(&list.cities, &self.settings.language).swap_remove(index);
+        // The last city stays.
+        if !list.remove(index) || !self.store_city_list(ctx, list) {
+            return;
+        }
+        append_log(&self.log_path, &format!("city removed: '{}'", city.city));
+        let editor = &mut self.board_editors.cities;
+        editor.status = format!(
+            "{} {label}.",
+            tr(&self.settings.language, "Đã xoá", "Removed")
+        );
+        editor.status_is_error = false;
+        ctx.request_repaint();
+    }
+
+    /// Prepare the editors of the panels when their panel opens, and drop unsaved
+    /// settings when it closes. The classic board only has Settings.
+    fn sync_board_editors(&mut self) {
+        if !self.circle_board() {
+            self.tools.panel = self.tools.panel.filter(|tool| *tool == Tool::Settings);
+        }
+        self.board_editors
+            .sync(self.tools.panel, &self.settings, startup_enabled);
+    }
+
+    fn save_settings_draft(&mut self, mut draft: SettingsDraft, ctx: &egui::Context) {
+        if !self.saved_as_classic() {
+            // The circle has its cities in their own panel, saved already.
+            draft.list = self.settings.city_list();
+        }
+        let needs_city = self.saved_as_classic() && draft.board_style == "classic";
         let result = (|| {
-            if draft.list.cities.is_empty() {
+            if needs_city && draft.list.cities.is_empty() {
                 anyhow::bail!(tr(
                     &draft.language,
                     "hãy thêm một thành phố trước",
@@ -7546,6 +7906,7 @@ impl App {
             settings.language = draft.language.clone();
             settings.temperature_unit = draft.temperature_unit.clone();
             settings.theme = draft.theme.clone();
+            settings.board_style = draft.board_style.clone();
             let warnings = settings.normalize();
             if draft.start_with_windows != startup_enabled() {
                 set_startup(draft.start_with_windows).context(tr(
@@ -7571,46 +7932,32 @@ impl App {
 
         match result {
             Ok((settings, warnings)) => {
-                // Removed cities leave no weather behind.
-                for city in &self.settings.cities {
-                    if !settings.cities.iter().any(|kept| kept.same_place(city)) {
-                        let _ = fs::remove_file(city_cache_path(&self.cache_path, city));
-                    }
-                }
+                remove_unused_caches(&self.cache_path, &self.settings, &settings);
                 self.settings_modified = fs::metadata(&self.settings_path)
                     .and_then(|metadata| metadata.modified())
                     .ok();
                 self.settings_warning = join_warnings(warnings);
-                {
-                    let mut editor = self
-                        .settings_editor
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    editor.begin_close();
+                // Settings close, on a board of either style.
+                self.tools.panel = None;
+                let editor = &mut self.board_editors.settings;
+                if editor.busy == Some(SettingsBusy::Saving) {
                     editor.busy = None;
-                    editor.status =
-                        tr(&settings.language, "Đã lưu cài đặt.", "Settings saved.").into();
+                    editor.status.clear();
                     editor.status_is_error = false;
                 }
-                ctx.request_repaint_of(settings_viewport_id());
                 self.apply_settings(ctx, settings);
             }
             Err(error) => {
-                let mut editor = self
-                    .settings_editor
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                editor.busy = None;
-                editor.status = format!(
+                let status = format!(
                     "{}: {error:#}",
                     tr(
-                        &editor.draft.language,
+                        &draft.language,
                         "Không lưu được cài đặt",
                         "Could not save settings"
                     )
                 );
-                editor.status_is_error = true;
-                ctx.request_repaint_of(settings_viewport_id());
+                self.board_editors.settings.fail(status);
+                ctx.request_repaint();
             }
         }
     }
@@ -7626,28 +7973,14 @@ impl App {
             return;
         }
         self.minimized = minimized;
-        self.shared
-            .visible
-            .store(self.main_on_screen(), Ordering::SeqCst);
         self.close_city_menu(ctx);
         if self.main_on_screen() {
-            // Settings may have been opened or closed meanwhile.
-            let settings_open = self
-                .settings_editor
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .open;
-            if settings_open {
-                self.place_settings(ctx);
-            } else {
-                self.recenter_main_window(ctx);
-            }
+            self.recenter_main_window(ctx);
         }
     }
 
     /// Bring the already-open weather window back in front of the app that
-    /// covered it, without closing or moving it. Settings, when open, is
-    /// raised after it so the pair comes back together.
+    /// covered it, without closing or moving it.
     fn raise_weather_window(&mut self, ctx: &egui::Context) {
         self.close_city_menu(ctx);
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
@@ -7655,26 +7988,18 @@ impl App {
         ));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        let settings_open = self
-            .settings_editor
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .open;
-        if settings_open {
-            self.settings_focus_pending = Some(Instant::now());
-        }
         ctx.request_repaint();
     }
 
     fn set_window_visible(&mut self, ctx: &egui::Context, visible: bool) {
         self.close_city_menu(ctx);
+        self.stop_main_window();
         if !visible && main_window_is_minimized() {
             park_minimized_main_window();
         }
         set_taskbar_button(visible);
         self.visible = visible;
         self.minimized = false;
-        self.shared.visible.store(visible, Ordering::SeqCst);
 
         if visible {
             self.visible_since = Instant::now();
@@ -7691,10 +8016,10 @@ impl App {
             if let Some(hwnd) = find_app_window() {
                 set_window_icon(hwnd);
             }
-            let (work_area, dragged) = self.main_home(ctx);
-            let size = flyout_size(work_area);
-            let (x, y) = dragged.unwrap_or_else(|| centered_position(work_area, size));
+            let home = self.main_home(ctx);
+            let (size, (x, y)) = (home.size, home.position());
             self.main_position = (x, y);
+            self.main_size = size;
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
                 size.0 as f32,
                 size.1 as f32,
@@ -7702,22 +8027,13 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
                 x as f32, y as f32,
             )));
-            let settings_open = self
-                .settings_editor
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .open;
-            if settings_open {
-                self.place_settings(ctx);
-                // It may be behind another app.
-                self.settings_focus_pending = Some(Instant::now());
-            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         } else {
             append_log(&self.log_path, "widget hide requested");
+            self.tools.panel = None;
             // Keep the root host technically visible but move it off-screen
             // at 1x1. Visible(false) can stop eframe's update loop, causing
-            // the deferred menu/Settings windows to vanish and tray commands
+            // the deferred menu/About windows to vanish and tray commands
             // to sit unprocessed.
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
                 HOST_HIDDEN_SIZE[0],
@@ -7736,24 +8052,18 @@ impl App {
     }
 
     /// Drop the blur of every closed surface (flyout toggle, click-outside,
-    /// menu choice, Settings close). Open surfaces request their own blur
+    /// menu choice). Open surfaces request their own blur
     /// from their viewport with their real pixels-per-point; requesting it
     /// here too, with a different scale, is what made the glass flicker.
     fn sync_glass_backdrops(&self, ctx: &egui::Context) {
         HOST_BACKDROP_LOG_PATH.get_or_init(|| self.log_path.clone());
         HOST_BACKDROP_CONTEXT.get_or_init(|| ctx.clone());
-        let settings_open = self
-            .settings_editor
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .open;
         for (surface, open) in [
             (GlassSurface::Flyout, self.visible),
             (
                 GlassSurface::ContextMenu,
                 self.context_menu_open.load(Ordering::SeqCst),
             ),
-            (GlassSurface::Settings, settings_open),
             (GlassSurface::Hourly, self.hourly_popup_open()),
             (GlassSurface::Cities, self.city_menu.is_some()),
             (GlassSurface::About, self.about_open.load(Ordering::SeqCst)),
@@ -7764,17 +8074,13 @@ impl App {
         }
     }
 
-    /// Apply the saved theme, or the Settings draft while Settings is
-    /// open, plus the current Windows accent. Draft clicks apply on the
-    /// next root frame; Windows theme/accent changes are picked up within
+    /// Apply the saved theme, or the draft while Settings are open, plus the current
+    /// Windows accent. Draft clicks apply on the next root frame; Windows theme/accent changes are picked up within
     /// a second without restarting. Closing Settings without saving
     /// returns every surface to the saved theme.
     fn sync_appearance(&mut self, ctx: &egui::Context) {
         let theme_choice = {
-            let editor = self
-                .settings_editor
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let editor = &self.board_editors.settings;
             if editor.open {
                 editor.draft.theme.clone()
             } else {
@@ -7798,7 +8104,6 @@ impl App {
         set_ui_appearance(appearance.0, appearance.1, appearance.2);
         ctx.request_repaint();
         for viewport in [
-            settings_viewport_id(),
             context_menu_viewport_id(),
             hourly_popup_viewport_id(),
             city_menu_viewport_id(),
@@ -7806,6 +8111,51 @@ impl App {
         ] {
             ctx.request_repaint_of(viewport);
         }
+    }
+
+    /// The saved style, whatever Settings preview.
+    fn saved_as_classic(&self) -> bool {
+        BoardStyle::parse(&self.settings.board_style) == Some(BoardStyle::Classic)
+    }
+
+    /// The saved board style, or the draft while Settings of the classic board are
+    /// open: choosing the circle there shows it, with the same draft in its own
+    /// panel. The circle has no such preview.
+    fn board_style(&self) -> BoardStyle {
+        let editor = &self.board_editors.settings;
+        let open = editor.open && self.tools.panel == Some(Tool::Settings);
+        let style = if open && self.saved_as_classic() {
+            &editor.draft.board_style
+        } else {
+            &self.settings.board_style
+        };
+        BoardStyle::parse(style).unwrap_or(BoardStyle::Circle)
+    }
+
+    fn circle_board(&self) -> bool {
+        self.board_style() == BoardStyle::Circle
+    }
+
+    /// Esc closes the city dropdown or the side panel first, then leaves the
+    /// maximized size. False when the board itself should close.
+    fn escape_inside_board(&mut self, ctx: &egui::Context) -> bool {
+        if self.city_menu.is_some() {
+            self.close_city_menu(ctx);
+            return true;
+        }
+        ctx.request_repaint();
+        if self.tools.panel.take().is_some() {
+            return true;
+        }
+        let maximized = self.maximized;
+        self.set_maximized(ctx, false);
+        maximized
+    }
+
+    /// What a click on a sector, or on the gear for Settings, does.
+    fn toggle_board_panel(&mut self, ctx: &egui::Context, tool: board::Tool) {
+        self.tools.toggle(tool);
+        ctx.request_repaint();
     }
 
     fn sync_tray_icon(&mut self) {
@@ -7877,6 +8227,11 @@ impl App {
             weather.timezone,
             tr(language, "Nguồn: Open-Meteo", "Source: Open-Meteo"),
         )
+    }
+
+    /// Whether that line tells of a problem, not only the age of the data.
+    fn footer_is_notice(&self) -> bool {
+        self.settings_warning.is_some() || self.last_error.is_some()
     }
 
     fn hourly_popup_data(&self) -> HourlyPopupData {
@@ -8227,20 +8582,7 @@ impl App {
         ctx.request_repaint();
     }
 
-    /// Close Settings and About together with the weather window. Settings
-    /// closes as with its own button: unsaved changes are dropped.
-    fn close_side_windows(&mut self, ctx: &egui::Context) {
-        {
-            let mut editor = self
-                .settings_editor
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if editor.open && editor.closing.is_none() {
-                editor.begin_close();
-                self.settings_focus_pending = None;
-                ctx.request_repaint_of(settings_viewport_id());
-            }
-        }
+    fn close_about(&mut self, ctx: &egui::Context) {
         if self.about_open.swap(false, Ordering::SeqCst) {
             self.about_focus_pending = false;
             ctx.send_viewport_cmd_to(about_viewport_id(), egui::ViewportCommand::Visible(false));
@@ -8387,7 +8729,6 @@ impl App {
         let context_menu_open = Arc::clone(&self.context_menu_open);
         let context_menu_has_focus = Arc::clone(&self.context_menu_has_focus);
         let context_menu_open_tick_ms = Arc::clone(&self.context_menu_open_tick_ms);
-        let shared = Arc::clone(&self.shared);
         let command_tx = self.command_tx.clone();
         let parent_ctx = ctx.clone();
         let menu_log_path = self.log_path.clone();
@@ -8443,9 +8784,7 @@ impl App {
                     _ => {}
                 }
 
-                let mut selected: Option<AppCommand> = None;
-                let mut weather_toggle_selected = false;
-                let mut exit_selected = false;
+                let mut selected = None;
                 apply_liquid_glass_native(
                     CONTEXT_MENU_TITLE,
                     &CONTEXT_MENU_GLASS_NATIVE,
@@ -8455,11 +8794,7 @@ impl App {
                 );
                 let glass = glass_level(menu_ctx, GlassSurface::ContextMenu);
                 egui::CentralPanel::default()
-                    .frame(
-                        egui::Frame::NONE
-                            .fill(egui::Color32::TRANSPARENT)
-                            .inner_margin(egui::Margin::same(16)),
-                    )
+                    .frame(context_menu_frame())
                     .show(menu_ctx, |ui| {
                         apply_liquid_glass_visuals(ui);
                         paint_liquid_glass(
@@ -8471,119 +8806,54 @@ impl App {
                                 .input(|input| input.viewport().focused)
                                 .unwrap_or(true),
                         );
-                        ui.set_min_width(CONTEXT_MENU_WIDTH - 32.0);
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        ui.spacing_mut().button_padding = GLASS_BUTTON_PADDING.into();
-                        let item_size = egui::vec2(ui.available_width(), GLASS_BUTTON_HEIGHT);
-
-                        let flyout_open = shared.visible.load(Ordering::SeqCst);
-                        if ui
-                            .add_sized(
-                                item_size,
-                                egui::Button::new(weather_menu_label(flyout_open, &menu_language)),
-                            )
-                            .clicked()
-                        {
-                            weather_toggle_selected = true;
-                        }
-                        ui.separator();
-                        if ui
-                            .add_sized(
-                                item_size,
-                                egui::Button::new(tr(
-                                    &menu_language,
-                                    "Làm mới ngay",
-                                    "Refresh now",
-                                )),
-                            )
-                            .clicked()
-                        {
-                            selected = Some(AppCommand::Refresh);
-                        }
-                        if ui
-                            .add_sized(
-                                item_size,
-                                egui::Button::new(tr(&menu_language, "Cài đặt...", "Settings...")),
-                            )
-                            .clicked()
-                        {
-                            selected = Some(AppCommand::OpenSettings);
-                        }
-                        if ui
-                            .add_sized(item_size, egui::Button::new(update_label.as_str()))
-                            .clicked()
-                        {
-                            selected = Some(AppCommand::CheckUpdates);
-                        }
-                        if ui
-                            .add_sized(
-                                item_size,
-                                egui::Button::new(tr(&menu_language, "Giới thiệu...", "About...")),
-                            )
-                            .clicked()
-                        {
-                            selected = Some(AppCommand::OpenAbout);
-                        }
-                        ui.separator();
-                        if ui
-                            .add_sized(
-                                item_size,
-                                egui::Button::new(tr(&menu_language, "Thoát", "Exit")),
-                            )
-                            .clicked()
-                        {
-                            exit_selected = true;
-                        }
+                        context_menu_style(ui);
+                        selected = context_menu_items(ui, &menu_language, &update_label);
                     });
 
-                if exit_selected {
-                    append_log(
-                        &menu_log_path,
-                        "app shutdown requested from widget context menu",
-                    );
-                    remove_tray_icon();
-                    std::process::exit(0);
-                }
-                if weather_toggle_selected {
-                    let was_visible = shared.visible.fetch_xor(true, Ordering::SeqCst);
-                    let show = weather_menu_show(was_visible);
-                    append_log(
-                        &menu_log_path,
-                        &format!(
-                            "widget context menu: {} selected; toggling flyout {}",
-                            weather_menu_label(was_visible, "en"),
-                            if show { "open" } else { "closed" }
-                        ),
-                    );
-                    let command = AppCommand::ToggleFlyout {
-                        id: shared.next_command_id(),
-                        show,
-                    };
-                    if command_tx.send(command).is_err() {
-                        shared.visible.store(was_visible, Ordering::SeqCst);
+                let command = match selected {
+                    None => return,
+                    Some(MenuItem::Refresh) => AppCommand::Refresh,
+                    Some(MenuItem::Settings) => AppCommand::OpenSettings,
+                    Some(MenuItem::CheckUpdates) => AppCommand::CheckUpdates,
+                    Some(MenuItem::About) => AppCommand::OpenAbout,
+                    Some(MenuItem::Exit) => {
+                        append_log(
+                            &menu_log_path,
+                            "app shutdown requested from widget context menu",
+                        );
+                        remove_tray_icon();
+                        std::process::exit(0);
                     }
-                    close_menu("item selected");
-                } else if let Some(command) = selected {
-                    if matches!(
-                        command,
-                        AppCommand::OpenSettings | AppCommand::OpenAbout | AppCommand::CheckUpdates
-                    ) {
-                        park_foreground();
-                    }
-                    let _ = command_tx.send(command);
-                    close_menu("item selected");
+                };
+                if !matches!(command, AppCommand::Refresh) {
+                    park_foreground();
                 }
+                let _ = command_tx.send(command);
+                close_menu("item selected");
             },
         );
     }
 
     fn process_refresh(&mut self, ctx: &egui::Context) {
         let mut start_pending = false;
+        while let Ok((path, weather)) = self.caches_rx.try_recv() {
+            // What came from the network since then is newer.
+            self.known_weather.entry(path).or_insert(weather);
+        }
 
         loop {
             match self.refresh_rx.try_recv() {
                 Ok((generation, result, cache_error)) => {
+                    let asked = |running: &RunningRefresh| running.generation == generation;
+                    let index = self.refreshes.iter().position(asked);
+                    let running = index.map(|index| self.refreshes.remove(index));
                     if generation != self.refresh_generation {
+                        // For a city that was shown before.
+                        if let (Some(running), Ok(weather)) = (running, result) {
+                            let city = running.settings.shown_city();
+                            let path = city_cache_path(&self.cache_path, &city);
+                            self.known_weather.insert(path, weather);
+                        }
                         continue;
                     }
                     self.refresh_in_flight = false;
@@ -8673,7 +8943,7 @@ impl eframe::App for App {
         // deferred popups. It must therefore stay fully transparent: an
         // opaque clear colour would paint dark corners around the rounded
         // cards. The flyout, context menu and
-        // Settings windows paint translucent liquid-glass cards over this
+        // About windows paint translucent liquid-glass cards over this
         // transparent clear colour, with a HostBackdropBrush backdrop
         // window behind each card supplying the real background blur.
         // The 1x1
@@ -8695,14 +8965,14 @@ impl eframe::App for App {
         repaint_changed_glass(ctx);
         self.process_main_drag(ctx);
         self.sync_minimized(ctx);
-        // Before anything below can ask for it, so that it runs a frame later.
-        self.focus_pending_settings(ctx);
+        self.step_main_window(ctx);
         self.process_commands(ctx);
         self.process_outside_left_click(ctx);
         self.close_city_menu_behind_other_app(ctx);
         self.sync_popup_with_menu();
         self.process_settings_actions(ctx);
         self.process_settings_events(ctx);
+        self.sync_board_editors();
         self.sync_appearance(ctx);
         self.process_place_names(ctx);
         self.process_refresh(ctx);
@@ -8714,7 +8984,7 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if self.visible {
                 append_log(&self.log_path, "widget close request; hiding flyout");
-                self.close_side_windows(ctx);
+                self.close_about(ctx);
                 self.set_window_visible(ctx, false);
             } else {
                 append_log(&self.log_path, "host close request ignored");
@@ -8724,6 +8994,14 @@ impl eframe::App for App {
         if self.last_settings_check.elapsed() >= Duration::from_secs(1) {
             self.last_settings_check = Instant::now();
             self.reload_settings_if_changed(ctx);
+            let home = self.main_home(ctx);
+            if self.maximized
+                && self.main_on_screen()
+                && (self.main_position, self.main_size) != (home.position(), home.size)
+            {
+                // The taskbar or the resolution changed.
+                self.recenter_main_window(ctx);
+            }
         }
 
         let refresh_interval = Duration::from_secs(self.settings.refresh_minutes * 60);
@@ -8738,20 +9016,9 @@ impl eframe::App for App {
         self.show_context_menu(ctx);
         self.show_city_menu(ctx);
         self.show_hourly_popup(ctx);
-        self.show_settings_window(ctx);
         self.show_about_window(ctx);
-        let settings_open = self
-            .settings_editor
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .open;
-        if self.settings_was_open && !settings_open && self.main_on_screen() {
-            self.recenter_main_window(ctx);
-        }
-        self.settings_was_open = settings_open;
         SURFACE_OPEN.store(
             self.visible
-                || settings_open
                 || self.context_menu_open.load(Ordering::SeqCst)
                 || self.about_open.load(Ordering::SeqCst)
                 || self.hourly_popup_open(),
@@ -8769,26 +9036,33 @@ impl eframe::App for App {
                 .take()
                 .is_none_or(|at| at.elapsed() > Duration::from_millis(300));
         }
-        if escape && self.city_menu.is_some() {
-            self.close_city_menu(ctx);
-        } else if escape {
+        let circle = self.circle_board();
+        if escape && !self.escape_inside_board(ctx) {
             self.set_window_visible(ctx, false);
             self.sync_glass_backdrops(ctx);
-            return;
         }
+        let standing = !self.maximized && self.main_glide.is_none();
+        MAIN_SIZABLE.store(self.visible && standing, Ordering::SeqCst);
 
         if !self.visible {
             return;
         }
 
+        let (area, radius) = self.main_card(ctx);
         apply_liquid_glass_native(
             WINDOW_TITLE,
             &FLYOUT_GLASS_NATIVE,
             ctx.pixels_per_point(),
             [0.0, 0.0],
-            22.0,
+            radius,
         );
         let glass = glass_level(ctx, GlassSurface::Flyout);
+        let motion = self.main_on_screen() && windows_animations_enabled();
+        let view = board::BoardView {
+            state: self.tools,
+            animate: motion,
+            notice: self.footer_is_notice(),
+        };
         let panel = WeatherPanel {
             settings: &self.settings,
             snapshot: self.snapshot.as_ref(),
@@ -8796,30 +9070,47 @@ impl eframe::App for App {
             footer: self.footer_text(),
             failed: self.last_error.is_some(),
             cities_open: self.city_menu.is_some(),
+            maximized: self.maximized,
+            radius,
+            motion,
             update: self.updater().reminder(),
             now: chrono::Utc::now(),
         };
-        let actions = egui::CentralPanel::default()
+        let editors = &mut self.board_editors;
+        let (actions, board_actions) = egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
                 apply_liquid_glass_visuals(ui);
-                paint_liquid_glass(
-                    ui.painter(),
-                    ui.max_rect(),
-                    22.0,
-                    glass,
-                    ctx.input(|input| input.viewport().focused).unwrap_or(true),
-                );
-                weather_panel(ui, &panel, glass)
+                let focused = ctx.input(|input| input.viewport().focused).unwrap_or(true);
+                let builder = egui::UiBuilder::new().max_rect(area);
+                ui.scope_builder(builder, |ui| {
+                    ui.set_clip_rect(area);
+                    styled_board(ui, &panel, &view, circle, editors, glass, focused)
+                })
+                .inner
             })
             .inner;
+
+        if let Some(tool) = board_actions.tool {
+            self.toggle_board_panel(ctx, tool);
+        }
+        if board_actions.close_panel {
+            self.tools.panel = None;
+            ctx.request_repaint();
+        }
+        if let Some(city) = board_actions
+            .city
+            .and_then(|index| self.settings.cities.get(index).cloned())
+        {
+            self.select_city(ctx, &city);
+        }
 
         if actions.refresh {
             self.reload_settings_if_changed(ctx);
             self.start_refresh(ctx);
         }
         if actions.open_settings {
-            self.open_settings(ctx);
+            self.toggle_board_panel(ctx, Tool::Settings);
         }
         if actions.pressed_beside_city {
             self.close_city_menu(ctx);
@@ -8830,13 +9121,16 @@ impl eframe::App for App {
         if let Some(action) = actions.update {
             self.update_action(ctx, action);
         }
-        if actions.drag {
+        if actions.maximize {
+            self.set_maximized(ctx, !self.maximized);
+        }
+        if actions.drag && standing {
             begin_main_drag();
         }
         if actions.minimize || actions.close {
             // Both buttons hide the window to the tray, together with its
-            // taskbar button. Closing also takes Settings and About along;
-            // minimizing leaves them open.
+            // taskbar button. Closing also takes About along;
+            // minimizing leaves it open.
             append_log(
                 &self.log_path,
                 if actions.close {
@@ -8846,7 +9140,7 @@ impl eframe::App for App {
                 },
             );
             if actions.close {
-                self.close_side_windows(ctx);
+                self.close_about(ctx);
             }
             self.set_window_visible(ctx, false);
             self.sync_glass_backdrops(ctx);
@@ -8864,6 +9158,8 @@ struct PanelActions {
     refresh: bool,
     open_settings: bool,
     minimize: bool,
+    /// Fill the work area, or go back to the former size.
+    maximize: bool,
     close: bool,
     /// The left button went down on an empty area.
     drag: bool,
@@ -8882,6 +9178,11 @@ struct WeatherPanel<'a> {
     /// The last update did not work.
     failed: bool,
     cities_open: bool,
+    maximized: bool,
+    /// Rounding of the window, also on the way to its maximized size.
+    radius: f32,
+    /// Changes of the layout may glide.
+    motion: bool,
     /// A new version to offer, and whether it is already downloaded.
     update: Option<(update::Version, bool)>,
     now: chrono::DateTime<chrono::Utc>,
@@ -9074,8 +9375,13 @@ fn column_strip(
     (count, column_width): (usize, f32),
     mut paint: impl FnMut(&egui::Painter, egui::Rect, usize),
 ) {
-    ui.painter()
-        .rect_filled(card, egui::CornerRadius::same(16), glass_card_fill(glass));
+    // Without a title the columns take its place, and a line below them shows
+    // where in the strip they are.
+    let framed = title.is_empty();
+    if !framed {
+        ui.painter()
+            .rect_filled(card, egui::CornerRadius::same(16), glass_card_fill(glass));
+    }
     let title = single_line(
         ui.painter(),
         title,
@@ -9089,8 +9395,14 @@ fn column_strip(
         flyout_palette::MUTED(),
     );
     // Clips exactly at its own edges, inside the rounded card.
-    let viewport = strip_viewport(card);
-    ui.scope_builder(egui::UiBuilder::new().max_rect(viewport), |ui| {
+    let viewport = if framed {
+        card.shrink2(egui::vec2(10.0, 0.0))
+            .with_min_y(card.top() + 8.0)
+            .with_max_y(card.bottom() - 16.0)
+    } else {
+        strip_viewport(card)
+    };
+    let scrolled = ui.scope_builder(egui::UiBuilder::new().max_rect(viewport), |ui| {
         ui.visuals_mut().clip_rect_margin = 0.0;
         // A plain mouse wheel scrolls sideways.
         ui.style_mut().always_scroll_the_only_direction = true;
@@ -9117,8 +9429,28 @@ fn column_strip(
                     }
                     paint(ui.painter(), column, index);
                 }
-            });
+            })
     });
+    let (whole, seen) = (
+        scrolled.inner.content_size.x,
+        scrolled.inner.inner_rect.width(),
+    );
+    if framed && whole > seen + 1.0 {
+        let track = viewport
+            .with_min_y(card.bottom() - 9.0)
+            .with_max_y(card.bottom() - 6.0);
+        let from = scrolled.inner.state.offset.x / whole * track.width();
+        let part = egui::Rect::from_min_size(
+            track.min + egui::vec2(from, 0.0),
+            egui::vec2(seen / whole * track.width(), track.height()),
+        );
+        let gold = egui::Color32::from_rgb(0xc8, 0x92, 0x3f);
+        let radius = egui::CornerRadius::same(2);
+        ui.painter()
+            .rect_filled(track, radius, gold.gamma_multiply(0.28));
+        ui.painter()
+            .rect_filled(part.intersect(track), radius, gold);
+    }
 }
 
 fn strip_viewport(card: egui::Rect) -> egui::Rect {
@@ -9130,15 +9462,86 @@ fn strip_viewport(card: egui::Rect) -> egui::Rect {
 
 /// Whole columns only, at least `minimum` wide, so none is cut in half
 /// before scrolling.
-fn fitted_column_width(available: f32, minimum: f32, count: usize) -> f32 {
-    let visible = (available / minimum)
+fn fitted_columns(available: f32, minimum: f32, count: usize) -> f32 {
+    (available / minimum)
         .floor()
         .max(1.0)
-        .min(count.max(1) as f32);
-    available / visible
+        .min(count.max(1) as f32)
 }
 
-fn weather_panel(ui: &mut egui::Ui, panel: &WeatherPanel<'_>, glass: f32) -> PanelActions {
+/// Width of the columns of a strip. While the board changes its size, one more
+/// or one less does not pop up: the others make room.
+fn strip_column_width(
+    ui: &egui::Ui,
+    card: egui::Rect,
+    id: &str,
+    (minimum, count): (f32, usize),
+    motion: bool,
+) -> f32 {
+    let available = strip_viewport(card).width();
+    let columns = fitted_columns(available, minimum, count);
+    let seconds = if motion { motion::PANEL_SECONDS } else { 0.0 };
+    let id = ui.id().with((id, "columns"));
+    available / motion::glide(ui.ctx(), id, columns, seconds)
+}
+
+/// The circle or the classic board. A change fades from one to the other: the
+/// picture stays below while the classic board comes or goes above it.
+fn styled_board(
+    ui: &mut egui::Ui,
+    panel: &WeatherPanel<'_>,
+    view: &board::BoardView,
+    circle: bool,
+    editors: &mut board::BoardEditors,
+    glass: f32,
+    focused: bool,
+) -> (PanelActions, board::BoardActions) {
+    /// Share of the way after which the picture is covered. The blur behind the
+    /// glass comes last, and goes first.
+    const COVERED: f32 = 0.8;
+    let seconds = if panel.motion {
+        motion::STYLE_SECONDS
+    } else {
+        0.0
+    };
+    let goal = if circle { 0.0 } else { 1.0 };
+    let way = motion::glide(ui.ctx(), egui::Id::new("board-style"), goal, seconds);
+    let area = ui.max_rect();
+    let place = |id| egui::UiBuilder::new().id_salt(id).max_rect(area);
+    let mut seen = (PanelActions::default(), board::BoardActions::default());
+    if way < COVERED {
+        ui.scope_builder(place("circle-board"), |ui| {
+            if circle {
+                seen = board::circle::board(ui, panel, view, editors, glass, focused);
+            } else {
+                freeze_ui(ui);
+                board::circle::board(ui, panel, view, editors, glass, focused);
+            }
+        });
+    }
+    if way > 0.0 {
+        ui.scope_builder(place("classic-board"), |ui| {
+            ui.multiply_opacity((way / COVERED).min(1.0));
+            let glass = glass * ((way - COVERED) / (1.0 - COVERED)).clamp(0.0, 1.0);
+            paint_liquid_glass(ui.painter(), area, panel.radius, glass, focused);
+            if circle {
+                freeze_ui(ui);
+                board::drawer::board(ui, panel, view.state, editors, glass);
+            } else {
+                seen = board::drawer::board(ui, panel, view.state, editors, glass);
+            }
+        });
+    }
+    seen
+}
+
+/// The classic board, without the drawer that may cover a part of it.
+fn weather_panel(
+    ui: &mut egui::Ui,
+    panel: &WeatherPanel<'_>,
+    glass: f32,
+    drawer: &board::drawer::Drawer,
+) -> PanelActions {
     let mut actions = PanelActions::default();
     // The window is a 1x1 off-screen host while closed, and the first frame
     // after opening can still have that size: there is nothing to lay out.
@@ -9146,94 +9549,43 @@ fn weather_panel(ui: &mut egui::Ui, panel: &WeatherPanel<'_>, glass: f32) -> Pan
     if size.x < PANEL_MIN_SIZE[0] || size.y < PANEL_MIN_SIZE[1] {
         return actions;
     }
-    let language = &panel.settings.language;
     let layout = panel_layout(ui.max_rect());
-
-    // Header: refresh | city (opens the city list) | settings, minimize, close.
     let header = layout.header;
-    let step = ROUND_BUTTON_SIZE + ROUND_BUTTON_GAP;
-    let first = header.left() + ROUND_BUTTON_SIZE / 2.0;
-    let last = header.right() - ROUND_BUTTON_SIZE / 2.0;
-    let [refresh, settings, minimize, close] = [
-        (
-            first,
-            RoundIcon::Refresh,
-            tr(language, "Làm mới ngay", "Refresh now"),
-        ),
-        (
-            last - step * 2.0,
-            RoundIcon::Settings,
-            tr(language, "Cài đặt", "Settings"),
-        ),
-        (
-            last - step,
-            RoundIcon::Minimize,
-            tr(language, "Thu nhỏ xuống khay", "Minimize to tray"),
-        ),
-        (
-            last,
-            RoundIcon::Close,
-            tr(language, "Đóng thời tiết", "Close weather"),
-        ),
-    ]
-    .map(|(x, icon, tooltip)| {
-        round_button(ui, egui::pos2(x, header.center().y), icon, tooltip).clicked()
-    });
-    // Places that do not move the window. The header buttons get a margin, so
-    // a near miss is not a drag either.
-    let mut controls: Vec<egui::Rect> = [first, last - step * 2.0, last - step, last]
-        .map(|x| {
-            egui::Rect::from_center_size(
-                egui::pos2(x, header.center().y),
-                egui::Vec2::splat(ROUND_BUTTON_SIZE + ROUND_BUTTON_GAP),
-            )
-        })
-        .to_vec();
-    actions.refresh = refresh;
-    actions.open_settings = settings;
-    actions.minimize = minimize;
-    actions.close = close;
-    let city = single_line(
-        ui.painter(),
-        &panel.location,
-        19.0,
-        flyout_palette::PRIMARY(),
-        // Centred, so both sides leave room for the chevron and the three
-        // buttons on the right.
-        header.width() - 2.0 * (step * 3.0 + 25.0),
-    );
-    let city_rect = egui::Rect::from_center_size(header.center(), city.size());
-    paint_centered(ui.painter(), header.center(), city);
-    // Vector chevron instead of a font glyph, so it can never render as an
-    // empty square.
-    let chevron = egui::pos2(city_rect.right() + 15.0, header.center().y + 1.0);
-    let stroke = egui::Stroke::new(2.0_f32, flyout_palette::SECONDARY());
-    // Points up while the list is open.
-    let tip = if panel.cities_open { -2.5 } else { 2.5 };
-    for side in [-5.0, 5.0] {
-        ui.painter().line_segment(
-            [
-                chevron + egui::vec2(side, -tip),
-                chevron + egui::vec2(0.0, tip),
-            ],
-            stroke,
+    let (mut controls, city_area) = panel_header(ui, panel, header, None, drawer, &mut actions);
+    controls.extend(drawer.rect);
+    ui.scope(|ui| {
+        drawer.cover(ui);
+        classic_forecast(
+            ui,
+            panel,
+            &layout,
+            glass,
+            drawer,
+            &mut controls,
+            &mut actions,
         );
-    }
-    let mut city_area = city_rect.expand2(egui::vec2(6.0, 4.0));
-    city_area.max.x = chevron.x + 10.0;
-    if ui
-        .interact(city_area, ui.id().with("panel-city"), egui::Sense::click())
-        .on_hover_text(tr(language, "Chọn thành phố", "Choose a city"))
-        .clicked()
-    {
-        actions.toggle_cities = true;
-    }
-    controls.push(city_area);
+    });
+    panel_press(ui, &controls, city_area, &mut actions);
+    actions
+}
+
+/// Everything below the header of the classic board.
+fn classic_forecast(
+    ui: &mut egui::Ui,
+    panel: &WeatherPanel<'_>,
+    layout: &PanelLayout,
+    glass: f32,
+    drawer: &board::drawer::Drawer,
+    controls: &mut Vec<egui::Rect>,
+    actions: &mut PanelActions,
+) {
+    let language = &panel.settings.language;
+    let header = layout.header;
 
     if let Some(weather) = panel.snapshot {
         controls.extend([layout.hourly, layout.daily]);
         paint_current_weather(ui.painter(), layout.current, panel.settings, weather);
-        weather_strips(ui, &layout, panel, weather, glass);
+        weather_strips(ui, layout, panel, weather, glass);
     } else {
         let middle = egui::pos2(
             header.center().x,
@@ -9274,38 +9626,233 @@ fn weather_panel(ui: &mut egui::Ui, panel: &WeatherPanel<'_>, glass: f32) -> Pan
                 egui::Button::new(tr(language, "Mở Cài đặt", "Open Settings")),
             )
             .clicked()
+            && !drawer.showing
         {
             actions.open_settings = true;
         }
     }
 
-    // A new version takes the place of the "last updated" line.
-    if let Some((version, ready)) = panel.update {
-        controls.push(layout.footer);
-        actions.update = update_banner(ui, layout.footer, version, ready, language);
+    panel_footer(
+        ui,
+        panel,
+        &panel.footer,
+        drawer.beside(layout.footer),
+        None,
+        controls,
+        actions,
+    );
+}
+
+/// Header of both boards: refresh, city name, settings, minimize, maximize or
+/// restore, close.
+/// Returns the places that do not move the window, and the city name's area.
+/// `scrim` goes behind the text when the board is a picture. Such a board has no
+/// line with the age and source of the data; the refresh button tells them.
+fn panel_header(
+    ui: &mut egui::Ui,
+    panel: &WeatherPanel<'_>,
+    header: egui::Rect,
+    scrim: Option<egui::Color32>,
+    drawer: &board::drawer::Drawer,
+    actions: &mut PanelActions,
+) -> (Vec<egui::Rect>, egui::Rect) {
+    let language = &panel.settings.language;
+    // Header: refresh | city (opens the city list) | the four others.
+    let step = ROUND_BUTTON_SIZE + ROUND_BUTTON_GAP;
+    let first = header.left() + ROUND_BUTTON_SIZE / 2.0;
+    let last = header.right() - ROUND_BUTTON_SIZE / 2.0;
+    let mut refresh_tip = tr(language, "Làm mới ngay", "Refresh now").to_owned();
+    if scrim.is_some() && !panel.footer.is_empty() {
+        refresh_tip = format!("{refresh_tip}\n{}", panel.footer);
+    }
+    // Maximize is temporarily removed while its glide is jerky in the
+    // Circle board. The Circle board also has no Settings gear in the
+    // header: its wheel already has a Settings sector.
+    let circle = scrim.is_some();
+    let right: Vec<(f32, RoundIcon, &str)> = if circle {
+        vec![
+            (
+                last - step,
+                RoundIcon::Minimize,
+                tr(language, "Thu nhỏ xuống khay", "Minimize to tray"),
+            ),
+            (
+                last,
+                RoundIcon::Close,
+                tr(language, "Đóng thời tiết", "Close weather"),
+            ),
+        ]
+    } else {
+        vec![
+            (
+                last - step * 2.0,
+                RoundIcon::Settings,
+                if drawer.showing {
+                    tr(language, "Đóng Cài đặt (Esc)", "Close Settings (Esc)")
+                } else {
+                    tr(language, "Cài đặt", "Settings")
+                },
+            ),
+            (
+                last - step,
+                RoundIcon::Minimize,
+                tr(language, "Thu nhỏ xuống khay", "Minimize to tray"),
+            ),
+            (
+                last,
+                RoundIcon::Close,
+                tr(language, "Đóng thời tiết", "Close weather"),
+            ),
+        ]
+    };
+    let mut buttons = vec![(first, RoundIcon::Refresh, refresh_tip.as_str())];
+    buttons.extend(right);
+    let clicked: Vec<bool> = buttons
+        .iter()
+        .map(|(x, icon, tooltip)| {
+            let center = egui::pos2(*x, header.center().y);
+            let button = round_button(ui, center, *icon, tooltip);
+            if *icon == RoundIcon::Settings {
+                if drawer.focus_gear {
+                    button.request_focus();
+                }
+                if drawer.showing {
+                    let accent = accent_border(true).to_opaque();
+                    let radius = ROUND_BUTTON_SIZE / 2.0 + 1.5;
+                    let ring = egui::Stroke::new(2.0_f32, accent);
+                    ui.painter()
+                        .circle(center, radius, accent.gamma_multiply(0.22), ring);
+                }
+            }
+            button.clicked()
+        })
+        .collect();
+    let refresh = clicked[0];
+    let (settings, minimize, close) = if circle {
+        (false, clicked[1], clicked[2])
+    } else {
+        (clicked[1], clicked[2], clicked[3])
+    };
+    // Places that do not move the window. The header buttons get a margin, so
+    // a near miss is not a drag either.
+    let mut controls: Vec<egui::Rect> = buttons
+        .iter()
+        .map(|(x, _, _)| {
+            egui::Rect::from_center_size(
+                egui::pos2(*x, header.center().y),
+                egui::Vec2::splat(ROUND_BUTTON_SIZE + ROUND_BUTTON_GAP),
+            )
+        })
+        .collect();
+    actions.refresh = refresh;
+    actions.open_settings = settings;
+    actions.minimize = minimize;
+    actions.maximize = false;
+    actions.close = close;
+    let city = single_line(
+        ui.painter(),
+        &panel.location,
+        19.0,
+        flyout_palette::PRIMARY(),
+        // Centred, so both sides leave room for the chevron and the four
+        // buttons on the right.
+        header.width() - 2.0 * (step * 3.0 + 25.0),
+    );
+    let city_rect = egui::Rect::from_center_size(header.center(), city.size());
+    if let Some(scrim) = scrim {
+        let mut pill = city_rect.expand2(egui::vec2(16.0, 4.0));
+        pill.max.x += 20.0;
+        ui.painter()
+            .rect_filled(pill, egui::CornerRadius::same(14), scrim);
+    }
+    paint_centered(ui.painter(), header.center(), city);
+    // Vector chevron instead of a font glyph, so it can never render as an
+    // empty square.
+    let chevron = egui::pos2(city_rect.right() + 15.0, header.center().y + 1.0);
+    let stroke = egui::Stroke::new(2.0_f32, flyout_palette::SECONDARY());
+    // Points up while the list is open.
+    let tip = if panel.cities_open { -2.5 } else { 2.5 };
+    for side in [-5.0, 5.0] {
+        ui.painter().line_segment(
+            [
+                chevron + egui::vec2(side, -tip),
+                chevron + egui::vec2(0.0, tip),
+            ],
+            stroke,
+        );
+    }
+    let mut city_area = city_rect.expand2(egui::vec2(6.0, 4.0));
+    city_area.max.x = chevron.x + 10.0;
+    if ui
+        .interact(city_area, ui.id().with("panel-city"), egui::Sense::click())
+        .on_hover_text(tr(language, "Chọn thành phố", "Choose a city"))
+        .clicked()
+    {
+        actions.toggle_cities = true;
+    }
+    controls.push(city_area);
+    (controls, city_area)
+}
+
+/// Least width of the footer with an update to offer.
+const OFFER_WIDTH: f32 = 520.0;
+
+/// Footer of both boards: an update to offer, or else `text`, if there is any.
+fn panel_footer(
+    ui: &mut egui::Ui,
+    panel: &WeatherPanel<'_>,
+    text: &str,
+    area: egui::Rect,
+    scrim: Option<egui::Color32>,
+    controls: &mut Vec<egui::Rect>,
+    actions: &mut PanelActions,
+) {
+    let language = &panel.settings.language;
+    // A new version takes the place of the text. Beside open Settings there may not
+    // be room for its buttons: it comes back when they are closed.
+    let update = panel.update.filter(|_| area.width() >= OFFER_WIDTH);
+    if let Some((version, ready)) = update {
+        controls.push(area);
+        if let Some(scrim) = scrim {
+            ui.painter().rect_filled(
+                area.shrink2(egui::vec2(0.0, 2.0)),
+                egui::CornerRadius::same(14),
+                scrim,
+            );
+        }
+        actions.update = update_banner(ui, area, version, ready, language);
     }
     let footer = single_line(
         ui.painter(),
-        if panel.update.is_none() {
-            &panel.footer
-        } else {
-            ""
-        },
+        if update.is_none() { text } else { "" },
         11.5,
         flyout_palette::MUTED(),
-        layout.footer.width(),
+        area.width(),
     );
     let shortened = footer.elided;
-    paint_centered(ui.painter(), layout.footer.center(), footer);
+    if let Some(scrim) = scrim.filter(|_| footer.size().x > 1.0) {
+        ui.painter().rect_filled(
+            egui::Rect::from_center_size(area.center(), footer.size())
+                .expand2(egui::vec2(12.0, 4.0)),
+            egui::CornerRadius::same(10),
+            scrim,
+        );
+    }
+    paint_centered(ui.painter(), area.center(), footer);
     if shortened {
         // Long errors stay readable in full.
-        ui.interact(
-            layout.footer,
-            ui.id().with("panel-footer"),
-            egui::Sense::hover(),
-        )
-        .on_hover_text(&panel.footer);
+        ui.interact(area, ui.id().with("panel-footer"), egui::Sense::hover())
+            .on_hover_text(text);
     }
+}
+
+/// What a press of the left button means outside the widgets.
+fn panel_press(
+    ui: &egui::Ui,
+    controls: &[egui::Rect],
+    city_area: egui::Rect,
+    actions: &mut PanelActions,
+) {
     // Read from the input instead of a widget below everything else: such a
     // widget would also start dragging under a pressed button.
     let pressed = ui.input(|input| {
@@ -9319,7 +9866,6 @@ fn weather_panel(ui: &mut egui::Ui, panel: &WeatherPanel<'_>, glass: f32) -> Pan
         ui.max_rect().contains(point) && !controls.iter().any(|rect| rect.contains(point))
     });
     actions.pressed_beside_city = pressed.is_some_and(|point| !city_area.contains(point));
-    actions
 }
 
 /// "Version 1.2.3 is available" and its buttons, centred in the footer.
@@ -9434,7 +9980,8 @@ fn paint_current_weather(
     let grid = egui::Rect::from_min_max(at(0.0, 168.0), area.max);
     let cell = egui::vec2(
         (grid.width() - 8.0) / 2.0,
-        ((grid.height() - 8.0) / 2.0).max(1.0),
+        // Not stretched on a large board.
+        ((grid.height() - 8.0) / 2.0).clamp(1.0, 130.0),
     );
     for (index, (value, label)) in metrics.into_iter().enumerate() {
         let min = grid.min
@@ -9467,46 +10014,97 @@ fn weather_strips(
     weather: &WeatherSnapshot,
     glass: f32,
 ) {
+    hourly_strip(
+        ui,
+        layout.hourly,
+        "hourly-strip",
+        panel,
+        weather,
+        glass,
+        StripDress::default(),
+    );
+    daily_strip(
+        ui,
+        layout.daily,
+        "daily-strip",
+        panel,
+        weather,
+        glass,
+        (DAY_COLUMN_WIDTH, false),
+    );
+}
+
+fn strip_text(
+    painter: &egui::Painter,
+    x: f32,
+    y: f32,
+    text: &str,
+    size: f32,
+    color: egui::Color32,
+) {
+    painter.text(
+        egui::pos2(x, y),
+        egui::Align2::CENTER_CENTER,
+        text,
+        egui::FontId::proportional(size),
+        color,
+    );
+}
+
+fn strip_rain_label(chance: Option<u8>) -> Option<String> {
+    chance
+        .filter(|chance| *chance >= 10)
+        .map(|chance| format!("{chance}%"))
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct StripDress {
+    /// Wide columns that fade to the colour of the coldest hour.
+    gradient: bool,
+    /// In a panel that has a heading and a frame already.
+    framed: bool,
+}
+
+/// The next 24 hours.
+fn hourly_strip(
+    ui: &mut egui::Ui,
+    card: egui::Rect,
+    id: &str,
+    panel: &WeatherPanel<'_>,
+    weather: &WeatherSnapshot,
+    glass: f32,
+    dress: StripDress,
+) {
     let language = &panel.settings.language;
     let fahrenheit = panel.settings.unit_symbol() == "F";
-    let text = |painter: &egui::Painter, x: f32, y: f32, text: &str, size: f32, color| {
-        painter.text(
-            egui::pos2(x, y),
-            egui::Align2::CENTER_CENTER,
-            text,
-            egui::FontId::proportional(size),
-            color,
-        );
-    };
-    let rain_label = |chance: Option<u8>| {
-        chance
-            .filter(|chance| *chance >= 10)
-            .map(|chance| format!("{chance}%"))
-    };
-
     let hours = hours_from_now(&weather.hourly, weather.updated_at, panel.now);
+    let coldest = hours
+        .iter()
+        .map(|hour| hour.temperature)
+        .fold(f64::MAX, f64::min);
     let shares = column_shares(
         &hours
             .iter()
             .map(|hour| hour.temperature)
             .collect::<Vec<_>>(),
     );
-    let width = fitted_column_width(
-        strip_viewport(layout.hourly).width(),
-        HOUR_COLUMN_WIDTH,
-        hours.len(),
-    );
+    let fit = (HOUR_COLUMN_WIDTH, hours.len());
+    let width = strip_column_width(ui, card, id, fit, panel.motion);
     column_strip(
         ui,
-        layout.hourly,
-        "hourly-strip",
-        tr(language, "DỰ BÁO THEO GIỜ", "HOURLY FORECAST"),
+        card,
+        id,
+        if dress.framed {
+            ""
+        } else {
+            tr(language, "DỰ BÁO THEO GIỜ", "HOURLY FORECAST")
+        },
         glass,
         (hours.len(), width),
         |painter, column, index| {
             let hour = &hours[index];
             let x = column.center().x;
-            text(
+            strip_text(
                 painter,
                 x,
                 column.top() + 10.0,
@@ -9523,8 +10121,8 @@ fn weather_strips(
                 weather_icon_kind(hour.weather_code, &weather.condition),
                 hour.is_day.or(weather.is_day),
             );
-            if let Some(rain) = rain_label(hour.precipitation_probability) {
-                text(
+            if let Some(rain) = strip_rain_label(hour.precipitation_probability) {
+                strip_text(
                     painter,
                     x,
                     column.top() + 53.0,
@@ -9539,15 +10137,27 @@ fn weather_strips(
                 egui::Stroke::new(1.0_f32, flyout_palette::GUIDE()),
             );
             let height = ((bottom - top) * shares[index]).max(7.0);
-            painter.rect_filled(
-                egui::Rect::from_min_max(
-                    egui::pos2(x - 3.5, bottom - height),
-                    egui::pos2(x + 3.5, bottom),
-                ),
-                egui::CornerRadius::same(3),
-                temperature_color(hour.temperature, fahrenheit),
-            );
-            text(
+            if dress.gradient {
+                // Down to the colour of the coldest hour.
+                paint_heat_bar(
+                    painter,
+                    x,
+                    (bottom - height, bottom),
+                    12.0,
+                    (hour.temperature, coldest),
+                    fahrenheit,
+                );
+            } else {
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(x - 3.5, bottom - height),
+                        egui::pos2(x + 3.5, bottom),
+                    ),
+                    egui::CornerRadius::same(3),
+                    temperature_color(hour.temperature, fahrenheit),
+                );
+            }
+            strip_text(
                 painter,
                 x,
                 column.bottom() - 10.0,
@@ -9557,7 +10167,22 @@ fn weather_strips(
             );
         },
     );
+}
 
+/// The next ten days, in columns at least `column_width` wide. `framed` is as
+/// in `StripDress`.
+fn daily_strip(
+    ui: &mut egui::Ui,
+    card: egui::Rect,
+    id: &str,
+    panel: &WeatherPanel<'_>,
+    weather: &WeatherSnapshot,
+    glass: f32,
+    (column_width, framed): (f32, bool),
+) {
+    let language = &panel.settings.language;
+    let fahrenheit = panel.settings.unit_symbol() == "F";
+    let hours = hours_from_now(&weather.hourly, weather.updated_at, panel.now);
     // Days start at the city's current date, also with cached data.
     let today = hours.first().map(|hour| hour.time.date());
     let days: Vec<_> = weather
@@ -9574,16 +10199,17 @@ fn weather_strips(
         .iter()
         .map(|day| day.temperature_max)
         .fold(f64::MIN, f64::max);
-    let width = fitted_column_width(
-        strip_viewport(layout.daily).width(),
-        DAY_COLUMN_WIDTH,
-        days.len(),
-    );
+    let fit = (column_width, days.len());
+    let width = strip_column_width(ui, card, id, fit, panel.motion);
     column_strip(
         ui,
-        layout.daily,
-        "daily-strip",
-        tr(language, "DỰ BÁO THEO NGÀY", "DAILY FORECAST"),
+        card,
+        id,
+        if framed {
+            ""
+        } else {
+            tr(language, "DỰ BÁO THEO NGÀY", "DAILY FORECAST")
+        },
         glass,
         (days.len(), width),
         |painter, column, index| {
@@ -9594,12 +10220,16 @@ fn weather_strips(
             } else {
                 day_label(day.date, language)
             };
-            text(
+            strip_text(
                 painter,
                 x,
                 column.top() + 10.0,
                 &label,
-                14.0,
+                if column_width < DAY_COLUMN_WIDTH {
+                    12.0
+                } else {
+                    14.0
+                },
                 flyout_palette::PRIMARY(),
             );
             draw_weather_icon_at(
@@ -9611,8 +10241,8 @@ fn weather_strips(
                 weather_icon_kind(day.weather_code, &weather.condition),
                 Some(true),
             );
-            if let Some(rain) = rain_label(day.precipitation_probability) {
-                text(
+            if let Some(rain) = strip_rain_label(day.precipitation_probability) {
+                strip_text(
                     painter,
                     x,
                     column.top() + 55.0,
@@ -9652,7 +10282,7 @@ fn weather_strips(
                     flyout_palette::MUTED(),
                 ),
             ] {
-                text(
+                strip_text(
                     painter,
                     x,
                     y,
@@ -9875,8 +10505,11 @@ fn main() -> eframe::Result {
             .with_position(HOST_HIDDEN_POSITION)
             .with_inner_size(HOST_HIDDEN_SIZE)
             .with_min_inner_size(HOST_HIDDEN_SIZE)
-            .with_max_inner_size([WINDOW_WIDTH, WINDOW_HEIGHT])
+            // Sizing and maximizing are done by `main_drag_proc` and
+            // `App::set_maximized`. With the usual style Windows would also
+            // snap and maximize the window by itself.
             .with_resizable(false)
+            .with_maximize_button(false)
             .with_decorations(false)
             .with_transparent(true)
             // Normal, not always-on-top: the open board has a taskbar
@@ -9946,6 +10579,337 @@ mod tests {
     }
 
     #[test]
+    fn chosen_board_size_fits_the_work_area() {
+        let wide = (0.0, 0.0, 2048.0, 1104.0);
+        assert_eq!(board_size(wide, None), (840.0, 480.0));
+        assert_eq!(board_size(wide, Some((1200.0, 700.0))), (1200.0, 700.0));
+        assert_eq!(board_size(wide, Some((3000.0, 2000.0))), (2048.0, 1104.0));
+        assert_eq!(board_size(wide, Some((100.0, 100.0))), WINDOW_MIN_SIZE);
+        // The whole of a small screen, also when that is less than the minimum.
+        let small = (0.0, 0.0, 640.0, 400.0);
+        assert_eq!(board_size(small, Some((900.0, 500.0))), (640.0, 400.0));
+    }
+
+    /// What `App::put_main_window` does with rectangles in points.
+    #[test]
+    fn board_glides_to_the_work_area_and_back() {
+        let radius = |maximized| board_radius(maximized) as f64;
+        for (work, scale) in [
+            ((0.0, 0.0, 2048.0, 1104.0), 1.25),
+            ((-1536.0, 40.0, 0.0, 864.0), 1.0),
+            ((0.0, 0.0, 1280.0, 680.0), 1.5),
+        ] {
+            let full = [
+                work.0,
+                work.1,
+                work.2 - work.0,
+                work.3 - work.1,
+                radius(true),
+            ];
+            for size in [WINDOW_MIN_SIZE, (840.0, 480.0), (1200.0, 640.0)] {
+                let (width, height) = board_size(work, Some(size));
+                let (left, top) = (work.0 + 30.0, work.3 - height - 20.0);
+                let home = [left, top, width, height, radius(false)];
+                for (from, to) in [(home, full), (full, home)] {
+                    let glide = motion::Glide::new(from, to, 7.0, motion::BOARD_SECONDS);
+                    assert_eq!(glide.at(7.0), from);
+                    let mut before = from;
+                    for step in 1..=90 {
+                        let now = 7.0 + step as f64 / 180.0;
+                        let shape = glide.at(now);
+                        for index in 0..5 {
+                            // Always on, never back, never past the end.
+                            let (last, here) = (before[index], shape[index]);
+                            assert!((here - last) * (to[index] - from[index]) >= 0.0);
+                            assert!((to[index] - here) * (to[index] - from[index]) >= 0.0);
+                            let step = (here - last).abs();
+                            let way = (to[index] - from[index]).abs();
+                            assert!(step <= way * 0.08 + 1e-6, "{step} of {way}");
+                        }
+                        // The window has room for the board on the whole way.
+                        for index in [2, 3] {
+                            let room = (glide.largest(index) * scale).round();
+                            assert!((shape[index] * scale).round() <= room);
+                        }
+                        before = shape;
+                    }
+                    assert_eq!(before, to);
+                    assert!(glide.done(7.0 + motion::BOARD_SECONDS as f64 + 0.02) && !glide.done(7.0 + 0.2));
+                }
+            }
+        }
+    }
+
+    /// Clicks on maximize that come faster than the way takes: no jump at any
+    /// of them, and in the end exactly the place of the last one.
+    #[test]
+    fn quick_clicks_on_maximize_do_not_lose_the_place() {
+        let home = [604.0, 312.0, 840.0, 480.0, 22.0];
+        let full = [0.0, 0.0, 2048.0, 1104.0, 0.0];
+        for clicks in 1..=9 {
+            let mut now = 3.0;
+            let mut glide = motion::Glide::new(home, home, now, 0.0);
+            let mut goal = home;
+            for click in 0..clicks {
+                goal = if click % 2 == 0 { full } else { home };
+                let here = glide.at(now);
+                glide = motion::Glide::new(here, goal, now, motion::BOARD_SECONDS);
+                assert_eq!(glide.at(now), here);
+                now += 0.02 + 0.035 * (click % 3) as f64;
+            }
+            assert_eq!(glide.at(now + motion::BOARD_SECONDS as f64 + 0.01), goal, "{clicks}");
+        }
+    }
+
+    #[test]
+    fn window_place_survives_a_damaged_file() {
+        let folder = test_folder("window-place");
+        let path = folder.join("window.toml");
+        assert_eq!(BoardPlace::load(&path), BoardPlace::default());
+        let place = BoardPlace {
+            corner: Some((-1536.5, 12.0)),
+            size: Some((901.6, 500.0)),
+        };
+        place.save(&path).unwrap();
+        place.save(&path).unwrap();
+        assert_eq!(BoardPlace::load(&path), place);
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        for (text, corner) in [
+            ("corner = [1.0", None),
+            ("", None),
+            ("corner = [5.0, 6.0]", Some((5.0, 6.0))),
+            ("corner = [nan, 6.0]\nsize = [0.0, -4.0]", None),
+        ] {
+            fs::write(&path, text).unwrap();
+            let place = BoardPlace::load(&path);
+            assert_eq!((place.corner, place.size), (corner, None), "{text}");
+        }
+        let _ = fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn edges_and_corners_of_the_board_can_be_gripped() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
+        };
+        // 840x480 points at 125 %.
+        let size = (1050, 600);
+        for (point, grip) in [
+            ((0, 300), Some(HTLEFT)),
+            ((1049, 300), Some(HTRIGHT)),
+            ((500, 3), Some(HTTOP)),
+            ((500, 599), Some(HTBOTTOM)),
+            ((1, 1), Some(HTTOPLEFT)),
+            ((1040, 8), Some(HTTOPRIGHT)),
+            ((10, 590), Some(HTBOTTOMLEFT)),
+            ((1036, 586), Some(HTBOTTOMRIGHT)),
+            ((500, 300), None),
+            ((12, 300), None),
+        ] {
+            assert_eq!(edge_grip(size, point, 1.25), grip, "{point:?}");
+        }
+        // The buttons of the header and the footer stay free.
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for (width, height) in [WINDOW_MIN_SIZE, (840.0, 480.0), (2048.0, 1104.0)] {
+                let card = egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width as f32, height as f32),
+                );
+                let layout = panel_layout(card);
+                let pixels = |value: f32| (value as f64 * scale).round() as i32;
+                let size = (pixels(card.width()), pixels(card.height()));
+                let button = egui::Rect::from_center_size(
+                    layout.header.right_center() - egui::vec2(ROUND_BUTTON_SIZE / 2.0, 0.0),
+                    egui::Vec2::splat(ROUND_BUTTON_SIZE),
+                );
+                for place in [button.right_top(), button.min, layout.footer.left_center()] {
+                    let point = (pixels(place.x), pixels(place.y));
+                    assert_eq!(edge_grip(size, point, scale), None, "{place:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dragged_edges_stop_at_the_minimum_and_at_the_screen() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT,
+        };
+        let area = [0, 0, 2560, 1380];
+        let least = (875, 525);
+        let sized = |rect, side| sized_rect(rect, side, area, least);
+        // Within the limits nothing changes.
+        let free = [100, 100, 1300, 800];
+        for side in [WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_BOTTOMRIGHT] {
+            assert_eq!(sized(free, side), free);
+        }
+        // Too small: the edge that is held does not move.
+        assert_eq!(sized([1200, 100, 1300, 800], WMSZ_LEFT)[0], 1300 - 875);
+        assert_eq!(sized([100, 100, 150, 800], WMSZ_RIGHT)[2], 100 + 875);
+        assert_eq!(
+            sized([1290, 790, 1300, 800], WMSZ_TOPLEFT),
+            [1300 - 875, 800 - 525, 1300, 800]
+        );
+        // Too large: it ends at the work area.
+        assert_eq!(sized([-40, -9, 1300, 800], WMSZ_TOPLEFT), [0, 0, 1300, 800]);
+        assert_eq!(
+            sized([100, 100, 2700, 1440], WMSZ_BOTTOMRIGHT),
+            [100, 100, 2560, 1380]
+        );
+        // Never smaller than allowed, not even at the edge of the screen.
+        let sized = sized([2000, 100, 2700, 800], WMSZ_RIGHT);
+        assert_eq!(sized[2], 2000 + 875);
+    }
+
+    /// The real sizing loop of Windows on a window like ours, but one that
+    /// nobody can see or click. It takes about a second:
+    /// `cargo test native_sizing -- --ignored`
+    #[test]
+    #[ignore = "opens an invisible window"]
+    fn native_sizing_works_without_a_frame_and_takes_the_blur_along() {
+        use windows_sys::Win32::Foundation::{HWND, RECT};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardState, SetKeyboardState};
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+        unsafe extern "system" fn procedure(
+            hwnd: HWND,
+            message: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize {
+            if message == WM_NCCALCSIZE && wparam != 0 {
+                // As winit does it for a window without a frame.
+                return 0;
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
+        unsafe fn window() -> HWND {
+            let class: Vec<u16> = "WeatherWidgetSizingTest\0".encode_utf16().collect();
+            let mut description: WNDCLASSW = std::mem::zeroed();
+            description.lpfnWndProc = Some(procedure);
+            description.lpszClassName = class.as_ptr();
+            RegisterClassW(&description);
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class.as_ptr(),
+                std::ptr::null(),
+                WS_CAPTION | WS_BORDER | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPSIBLINGS,
+                200,
+                150,
+                300,
+                200,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            hwnd
+        }
+        unsafe fn pump(ms: u64) {
+            let end = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < end {
+                let mut message: MSG = std::mem::zeroed();
+                while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    DispatchMessageW(&message);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        unsafe fn place(hwnd: HWND) -> [i32; 4] {
+            let mut rect: RECT = std::mem::zeroed();
+            GetWindowRect(hwnd, &mut rect);
+            [rect.left, rect.top, rect.right, rect.bottom]
+        }
+
+        unsafe {
+            let (hwnd, blur) = (window(), window());
+            assert_ne!(
+                windows_sys::Win32::UI::Shell::SetWindowSubclass(hwnd, Some(main_drag_proc), 1, 0),
+                0
+            );
+            FLYOUT_BACKDROP_HWND.store(blur as usize, Ordering::SeqCst);
+
+            // Moving and sizing in one step.
+            let rect = [220, 160, 220 + 500, 160 + 320];
+            *MAIN_PLACE.lock().unwrap() = Some((rect, [500, 320]));
+            PostMessageW(hwnd, MAIN_PLACE_MESSAGE, 0, 0);
+            pump(60);
+            assert_eq!((place(hwnd), place(blur)), (rect, rect));
+
+            // On the way to another size the window is larger than the board, and
+            // the blur lies behind the board only.
+            let room = [200, 150, 200 + 700, 150 + 400];
+            for size in [[520, 330], [640, 390]] {
+                *MAIN_PLACE.lock().unwrap() = Some((room, size));
+                PostMessageW(hwnd, MAIN_PLACE_MESSAGE, 0, 0);
+                pump(60);
+                assert_eq!(place(hwnd), room);
+                assert_eq!(place(blur), [200, 150, 200 + size[0], 150 + size[1]]);
+            }
+            *MAIN_PLACE.lock().unwrap() = Some((rect, [500, 320]));
+            PostMessageW(hwnd, MAIN_PLACE_MESSAGE, 0, 0);
+            pump(60);
+            assert_eq!((place(hwnd), place(blur)), (rect, rect));
+
+            // Grips only while the board may be sized.
+            let corner = (rect[2] - 3) as u16 as u32 | ((rect[3] - 3) as u32) << 16;
+            let hit = || SendMessageW(hwnd, WM_NCHITTEST, 0, corner as isize) as u32;
+            assert_eq!(hit(), HTCLIENT);
+            MAIN_SIZABLE.store(true, Ordering::SeqCst);
+            assert_eq!(hit(), HTBOTTOMRIGHT);
+
+            // The loop asks for the pressed button of this thread only.
+            let mut keys = [0u8; 256];
+            GetKeyboardState(keys.as_mut_ptr());
+            keys[1] = 0x80;
+            SetKeyboardState(keys.as_ptr());
+            let target = hwnd as usize;
+            let seen = std::thread::spawn(move || {
+                let hwnd = target as HWND;
+                let mut seen = false;
+                for _ in 0..8 {
+                    std::thread::sleep(Duration::from_millis(40));
+                    seen |= MAIN_IN_HAND.load(Ordering::SeqCst);
+                    PostMessageW(hwnd, WM_MOUSEMOVE, 1, 0);
+                }
+                PostMessageW(hwnd, WM_LBUTTONUP, 0, 0);
+                seen
+            });
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            PostMessageW(
+                hwnd,
+                WM_NCLBUTTONDOWN,
+                HTBOTTOMRIGHT as usize,
+                corner as isize,
+            );
+            pump(600);
+            keys[1] = 0;
+            SetKeyboardState(keys.as_ptr());
+            assert!(seen.join().unwrap(), "the sizing loop did not start");
+            assert!(!MAIN_IN_HAND.load(Ordering::SeqCst));
+            // It was smaller than allowed, so the loop made it larger.
+            let after = place(hwnd);
+            assert_eq!([after[0], after[1]], [rect[0], rect[1]]);
+            assert!(after[2] - after[0] >= WINDOW_MIN_SIZE.0 as i32, "{after:?}");
+            assert!(after[3] - after[1] >= WINDOW_MIN_SIZE.1 as i32, "{after:?}");
+            assert_eq!(place(blur), after);
+            let dropped = MAIN_DROPPED_AT.lock().unwrap().take();
+            assert_eq!(dropped, Some((after, true)));
+            // Nothing is left of the borrowed frame.
+            assert_eq!(GetWindowLongPtrW(hwnd, GWL_STYLE), style);
+            println!("sized to {after:?}");
+
+            MAIN_SIZABLE.store(false, Ordering::SeqCst);
+            FLYOUT_BACKDROP_HWND.store(0, Ordering::SeqCst);
+            DestroyWindow(hwnd);
+            DestroyWindow(blur);
+        }
+    }
+
+    #[test]
     fn tray_click_raises_a_covered_window_instead_of_closing_it() {
         // Closed or minimized: open, whatever is in front.
         assert_eq!(tray_click_action(false, false), TrayClickAction::Open);
@@ -9960,10 +10924,6 @@ mod tests {
     fn foreground_note_ignores_taskbar_and_temporary_surfaces() {
         assert_eq!(
             foreground_note(true, WINDOW_TITLE, "Window Class"),
-            ForegroundNote::Weather
-        );
-        assert_eq!(
-            foreground_note(true, SETTINGS_TITLE, "Window Class"),
             ForegroundNote::Weather
         );
         // Context menu / hidden tray window: keep the previous state.
@@ -10019,7 +10979,7 @@ mod tests {
         assert_eq!(day_bar_span(15.0, 15.0, 15.0, 15.0), (0.0, 0.0));
     }
 
-    fn panel_snapshot(fahrenheit: bool) -> WeatherSnapshot {
+    pub(crate) fn panel_snapshot(fahrenheit: bool) -> WeatherSnapshot {
         let unit = |celsius: f64| {
             if fahrenheit {
                 celsius * 1.8 + 32.0
@@ -10080,6 +11040,8 @@ mod tests {
             apparent_temperature: Some(unit(-15.0)),
             uv_index: Some(4.0),
             is_day: Some(true),
+            wind_direction: Some(45.0),
+            utc_offset_seconds: None,
             hourly,
             daily,
         }
@@ -10101,12 +11063,12 @@ mod tests {
                 .frame(egui::Frame::NONE)
                 .show(ctx, |ui| {
                     apply_liquid_glass_visuals(ui);
-                    weather_panel(ui, panel, 1.0);
+                    weather_panel(ui, panel, 1.0, &Default::default());
                 });
         })
     }
 
-    fn lato_context(scale: f32) -> egui::Context {
+    pub(crate) fn lato_context(scale: f32) -> egui::Context {
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
         fonts.font_data.insert(
@@ -10124,7 +11086,7 @@ mod tests {
     }
 
     /// Visible part and clip of every text on the panel.
-    fn panel_texts(output: &egui::FullOutput) -> Vec<(String, egui::Rect, egui::Rect)> {
+    pub(crate) fn panel_texts(output: &egui::FullOutput) -> Vec<(String, egui::Rect, egui::Rect)> {
         output
             .shapes
             .iter()
@@ -10159,6 +11121,9 @@ mod tests {
                         footer: "Cập nhật 2026-12-25 20:20 • Open-Meteo".into(),
                         failed: false,
                         cities_open: false,
+                        maximized: false,
+                        radius: board_radius(false),
+                        motion: false,
                         update: None,
                         now: snapshot.updated_at,
                     };
@@ -10199,6 +11164,25 @@ mod tests {
     }
 
     #[test]
+    fn cache_from_before_the_city_clock_still_loads() {
+        let mut snapshot = panel_snapshot(false);
+        snapshot.utc_offset_seconds = Some(32_400);
+        let mut cache = serde_json::to_value(&snapshot).unwrap();
+        let read = |cache: &serde_json::Value| -> WeatherSnapshot {
+            serde_json::from_value(cache.clone()).unwrap()
+        };
+        assert_eq!(read(&cache).utc_offset_seconds, Some(32_400));
+        cache.as_object_mut().unwrap().remove("utc_offset_seconds");
+        let old = read(&cache);
+        assert_eq!(old.utc_offset_seconds, None);
+        assert_eq!(old.hourly.len(), snapshot.hourly.len());
+        // Its clock is that of the first hour of the forecast.
+        let clock = old.city_time(old.updated_at);
+        let first = old.hourly[0].time;
+        assert!(clock >= first && clock < first + chrono::Duration::hours(1));
+    }
+
+    #[test]
     fn main_window_handles_long_and_missing_data() {
         let settings = Settings {
             city: "X".into(),
@@ -10228,6 +11212,9 @@ mod tests {
                     footer: "Không tải được thời tiết: lỗi kết nối ".repeat(8),
                     failed: false,
                     cities_open: false,
+                    maximized: false,
+                    radius: board_radius(false),
+                    motion: false,
                     update: None,
                     now: chrono::Utc::now(),
                 };
@@ -10256,6 +11243,9 @@ mod tests {
             footer: String::new(),
             failed: false,
             cities_open: false,
+            maximized: false,
+            radius: board_radius(false),
+            motion: false,
             update: None,
             now: snapshot.updated_at,
         };
@@ -10306,6 +11296,9 @@ mod tests {
                     footer: String::new(),
                     failed: false,
                     cities_open: false,
+                    maximized: false,
+                    radius: board_radius(false),
+                    motion: false,
                     update: None,
                     now: snapshot.updated_at,
                 };
@@ -10401,6 +11394,9 @@ mod tests {
             footer: String::new(),
             failed: false,
             cities_open: false,
+            maximized: false,
+            radius: board_radius(false),
+            motion: false,
             update: None,
             now: snapshot.updated_at,
         };
@@ -10470,14 +11466,22 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let mut editor = SettingsEditor::default();
 
-        begin_city_search(&mut editor, "Hanoi".into(), &tx, "en");
+        begin_city_search(
+            &mut editor,
+            EditorPlace::Settings,
+            "Hanoi".into(),
+            &tx,
+            "en",
+        );
 
         match rx.try_recv().unwrap() {
             SettingsAction::SearchCities {
+                place,
                 query,
                 generation,
                 language,
             } => {
+                assert_eq!(place, EditorPlace::Settings);
                 assert_eq!(query, "Hanoi");
                 assert_eq!(generation, editor.search_generation);
                 assert_eq!(language, "en");
@@ -10487,7 +11491,7 @@ mod tests {
         assert_eq!(editor.busy, Some(SettingsBusy::Searching));
     }
 
-    fn place(city: &str, country: &str, at: Option<(f64, f64)>) -> SavedCity {
+    pub(crate) fn place(city: &str, country: &str, at: Option<(f64, f64)>) -> SavedCity {
         SavedCity {
             city: city.into(),
             country: country.into(),
@@ -10498,7 +11502,7 @@ mod tests {
         }
     }
 
-    fn test_folder(name: &str) -> PathBuf {
+    pub(crate) fn test_folder(name: &str) -> PathBuf {
         let folder = env::temp_dir().join(format!("weatherwidget-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&folder);
         fs::create_dir_all(&folder).unwrap();
@@ -10863,24 +11867,42 @@ longitude = 10.0
         }
     }
 
-    /// Settings with a draft list, driven event by event.
-    fn settings_pass(
+    /// A drawer in which everything is seen without scrolling.
+    const FORM: egui::Vec2 = egui::Vec2::new(404.0, 760.0);
+
+    /// The form of the drawer of the classic board, driven event by event.
+    pub(crate) fn settings_pass(
         ctx: &egui::Context,
         editor: &mut SettingsEditor,
         events: Vec<egui::Event>,
     ) -> egui::FullOutput {
+        form_pass(ctx, FORM, editor, events).0
+    }
+
+    /// Whether the form was closed as well.
+    fn form_pass(
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        editor: &mut SettingsEditor,
+        events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, bool) {
         let (tx, _rx) = mpsc::channel();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
         let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(SETTINGS_WIDTH, SETTINGS_OPEN_SLOT_HEIGHT),
-            )),
+            screen_rect: Some(rect),
             events,
             ..Default::default()
         };
-        ctx.run(input, |ctx| {
-            settings_panel(ctx, editor, &tx, 1.0);
-        })
+        let mut closed = false;
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    apply_liquid_glass_visuals(ui);
+                    closed |= board::drawer::form(ui, rect, editor, &tx, [false; 2]);
+                });
+        });
+        (output, closed)
     }
 
     /// Visible remove buttons of the saved cities.
@@ -11004,7 +12026,7 @@ longitude = 10.0
                 .expect("the checkbox label");
             // The box and its label together are centred like the buttons.
             let center = (text.left() - 26.0 + text.right()) / 2.0;
-            assert!((center - SETTINGS_WIDTH / 2.0).abs() < 3.0, "{center}");
+            assert!((center - FORM.x / 2.0).abs() < 3.0, "{center}");
             // On the box, then on the label.
             let on_box = egui::pos2(text.left() - 17.0, text.center().y);
             for (point, expected) in [(on_box, true), (text.center(), false)] {
@@ -11038,12 +12060,14 @@ longitude = 10.0
                 .into_iter()
                 .filter(|(text, ..)| text.contains(" số ") && !text.starts_with("Đã"))
                 .collect();
-            assert!((4..=6).contains(&rows.len()), "{}", rows.len());
+            assert!(rows.len() >= 4, "{}", rows.len());
             // The city just added is in view.
             assert!(rows.iter().any(|(text, ..)| text.contains("số 39")));
-            let clip = rows[0].2;
-            assert!(clip.height() <= SETTINGS_RESULTS_HEIGHT + 8.0, "{clip:?}");
-            assert_eq!(settings_pills(&output.shapes).len(), 11);
+            // Save and the close button do not scroll with it.
+            let save = settings_pills(&output.shapes).pop().unwrap();
+            assert!((save.bottom() - (FORM.y - 13.0)).abs() < 1.1, "{save:?}");
+            assert!(rows.iter().all(|(_, _, clip)| clip.bottom() < save.top()));
+            assert_eq!(round_circles(&output.shapes).len(), 1);
         }
     }
 
@@ -11063,6 +12087,7 @@ longitude = 10.0
             refresh_minutes: 45,
             language: "en".into(),
             theme: "system".into(),
+            board_style: "classic".into(),
             cities: Vec::new(),
         };
         save_settings_file(&path, &settings).unwrap();
@@ -11077,6 +12102,7 @@ longitude = 10.0
         assert_eq!(loaded.refresh_minutes, 45);
         assert_eq!(loaded.language, "en");
         assert_eq!(loaded.theme, "system");
+        assert_eq!(loaded.board_style, "classic");
     }
 
     #[test]
@@ -11102,6 +12128,8 @@ longitude = 10.0
             apparent_temperature: Some(32.0),
             uv_index: Some(5.0),
             is_day: Some(true),
+            wind_direction: None,
+            utc_offset_seconds: None,
             hourly: Vec::new(),
             daily: Vec::new(),
         };
@@ -11312,6 +12340,8 @@ longitude = 10.0
                         status.is_empty() || texts.iter().any(|(text, ..)| *text == status),
                         "{status}"
                     );
+                    let version = env!("CARGO_PKG_VERSION");
+                    assert!(texts.iter().any(|(text, ..)| text.ends_with(version)));
                     for (index, (text, rect, _)) in texts.iter().enumerate() {
                         assert!(card.contains_rect(*rect), "{language}: '{text}' {rect:?}");
                         for (other, other_rect, _) in &texts[index + 1..] {
@@ -11366,6 +12396,9 @@ longitude = 10.0
                     footer: "Cập nhật lúc nãy".into(),
                     failed: false,
                     cities_open: false,
+                    maximized: false,
+                    radius: board_radius(false),
+                    motion: false,
                     update: Some((version, ready)),
                     now: snapshot.updated_at,
                 };
@@ -11407,7 +12440,8 @@ longitude = 10.0
                                 ctx,
                                 |ui| {
                                     apply_liquid_glass_visuals(ui);
-                                    let actions = weather_panel(ui, &panel, 1.0);
+                                    let actions =
+                                        weather_panel(ui, &panel, 1.0, &Default::default());
                                     seen.drag |= actions.drag;
                                     seen.update = seen.update.or(actions.update);
                                 },
@@ -11424,11 +12458,11 @@ longitude = 10.0
     fn a_closed_menu_does_not_come_back_as_an_empty_window() {
         let ctx = egui::Context::default();
         ctx.set_embed_viewports(false);
-        let (menu, settings) = (context_menu_viewport_id(), settings_viewport_id());
+        let (menu, about) = (context_menu_viewport_id(), about_viewport_id());
         let root_frame = |with_menu: bool| {
             ctx.run(egui::RawInput::default(), |ctx| {
                 repaint_changed_glass(ctx);
-                for id in [Some(settings), with_menu.then_some(menu)]
+                for id in [Some(about), with_menu.then_some(menu)]
                     .into_iter()
                     .flatten()
                 {
@@ -11436,25 +12470,25 @@ longitude = 10.0
                 }
             })
         };
-        // Whether the windows after a frame of Settings include the menu.
-        let menu_after_settings_frame = || {
+        // Whether the windows after a frame of About include the menu.
+        let menu_after_about_frame = || {
             let mut input = egui::RawInput {
-                viewport_id: settings,
+                viewport_id: about,
                 ..Default::default()
             };
-            input.viewports.insert(settings, Default::default());
+            input.viewports.insert(about, Default::default());
             ctx.run(input, |_| {}).viewport_output.contains_key(&menu)
         };
         root_frame(true);
         root_frame(false);
-        assert!(!menu_after_settings_frame());
+        assert!(!menu_after_about_frame());
         note_glass_change(&ctx, GlassSurface::ContextMenu);
-        assert!(!menu_after_settings_frame());
+        assert!(!menu_after_about_frame());
         assert!(!root_frame(false).viewport_output.contains_key(&menu));
-        assert!(!menu_after_settings_frame());
+        assert!(!menu_after_about_frame());
         // What used to happen.
         ctx.request_repaint_of(menu);
-        assert!(menu_after_settings_frame());
+        assert!(menu_after_about_frame());
     }
 
     #[test]
@@ -11543,31 +12577,28 @@ longitude = 10.0
         let size = (208.0, 200.0);
         let popup = (1532.0, 924.0, 444.0, 172.0);
         // Left side, bottom edges aligned.
-        let place = menu_beside_popup(work, popup, None, None, size);
+        let place = menu_beside_popup(work, popup, None, size);
         assert_eq!(place, Some((1314.0, 896.0)));
         // The centred main window is higher up and changes nothing.
         let main = (604.0, 312.0, 840.0, 480.0);
-        assert_eq!(
-            menu_beside_popup(work, popup, Some(main), None, size),
-            place
-        );
+        assert_eq!(menu_beside_popup(work, popup, Some(main), size), place);
         // No room on the left: right side.
         let left_popup = (100.0, 924.0, 444.0, 172.0);
         assert_eq!(
-            menu_beside_popup(work, left_popup, None, None, size),
+            menu_beside_popup(work, left_popup, None, size),
             Some((554.0, 896.0))
         );
         // No room on either side: above the popup.
         let narrow = (0.0, 0.0, 600.0, 1104.0);
         assert_eq!(
-            menu_beside_popup(narrow, left_popup, None, None, size),
+            menu_beside_popup(narrow, left_popup, None, size),
             Some((336.0, 714.0))
         );
         // 1920x1080 at 125%: left of the popup would cover the main window.
         let work = (0.0, 0.0, 1536.0, 816.0);
         let popup = (1084.0, 636.0, 444.0, 172.0);
         let main = (348.0, 168.0, 840.0, 480.0);
-        let (x, y) = menu_beside_popup(work, popup, Some(main), None, size).unwrap();
+        let (x, y) = menu_beside_popup(work, popup, Some(main), size).unwrap();
         assert_eq!((x, y), (1200.0, 426.0));
         for other in [popup, main] {
             assert!(!cards_overlap((x, y, size.0, size.1), other));
@@ -11691,12 +12722,10 @@ longitude = 10.0
     }
 
     #[test]
-    fn settings_window_fits_its_content_in_every_state() {
-        let (tx, _rx) = mpsc::channel();
+    fn settings_form_fits_in_every_state() {
         let long_error = "City search failed: error sending request for url ".repeat(4);
-        let mut compact = Vec::new();
         for scale in [1.0_f32, 1.25, 1.5, 2.0] {
-            for language in ["vi", "en"] {
+            for (language, width) in [("vi", 356.0), ("en", 356.0), ("vi", 500.0)] {
                 for (results, status, busy) in [
                     (0, "", None),
                     (0, "Tìm thấy 1 vị trí phù hợp.", None),
@@ -11705,118 +12734,58 @@ longitude = 10.0
                     (10, "Tìm thấy 10 vị trí phù hợp.", None),
                     (0, long_error.as_str(), None),
                 ] {
-                    let ctx = egui::Context::default();
-                    ctx.set_pixels_per_point(scale);
+                    let ctx = lato_context(scale);
                     let mut editor = SettingsEditor {
                         open: true,
                         status: status.into(),
                         busy,
                         search_query: "Thành phố Hồ Chí Minh, Việt Nam".into(),
-                        results: (0..results)
-                            .map(|index| weather::CityResult {
-                                id: None,
-                                name: format!("Springfield {index}"),
-                                region: Some("Massachusetts".into()),
-                                country: Some("United States".into()),
-                                latitude: 42.0,
-                                longitude: -72.0,
-                                timezone: None,
-                            })
-                            .collect(),
+                        results: vec![springfield(); results],
                         ..SettingsEditor::default()
                     };
                     editor.draft.language = language.into();
-                    let mut height = SETTINGS_COMPACT_HEIGHT;
-                    let mut pass = |height: f32| {
-                        let mut needed = 0.0;
-                        let input = egui::RawInput {
-                            screen_rect: Some(egui::Rect::from_min_size(
-                                egui::Pos2::ZERO,
-                                egui::vec2(SETTINGS_WIDTH, height),
-                            )),
-                            ..Default::default()
-                        };
-                        let output = ctx.run(input, |ctx| {
-                            needed = settings_panel(ctx, &mut editor, &tx, 1.0);
-                        });
-                        (needed, output.shapes)
-                    };
-                    // Zoom is applied at the start of the next pass.
-                    pass(height);
-                    pass(height);
-                    // One resize must be enough, with no creeping.
-                    height = pass(height).0;
-                    let (settled, _) = pass(height);
-                    let (again, shapes) = pass(height);
-                    assert_eq!(settled, height, "{language} {scale} {status}");
-                    assert_eq!(again, height);
-                    if results == 0 && status.is_empty() {
-                        compact.push(height);
+                    // High enough for all of the results.
+                    let size = egui::vec2(width, 1000.0);
+                    for _ in 0..3 {
+                        form_pass(&ctx, size, &mut editor, Vec::new());
                     }
-
-                    let inner = egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(SETTINGS_WIDTH, height),
-                    )
-                    .shrink(SETTINGS_PADDING - 1.5);
-                    let mut buttons = 0;
-                    let mut closes = 0;
+                    let shapes = form_pass(&ctx, size, &mut editor, Vec::new()).0.shapes;
+                    let inner = egui::Rect::from_min_size(egui::Pos2::ZERO, size)
+                        .shrink2([12.0, 5.0].into());
                     for clipped in &shapes {
-                        match &clipped.shape {
-                            egui::Shape::Text(text) => {
-                                let visible =
-                                    text.visual_bounding_rect().intersect(clipped.clip_rect);
-                                if visible.is_positive() && !text.galley.text().is_empty() {
-                                    assert!(
-                                        inner.contains_rect(visible),
-                                        "{:?} outside at {visible:?}",
-                                        text.galley.text()
-                                    );
-                                }
-                            }
-                            egui::Shape::Rect(rect)
-                                if rect.corner_radius
-                                    == egui::CornerRadius::same(GLASS_BUTTON_RADIUS)
-                                    && (rect.rect.height() - GLASS_BUTTON_HEIGHT).abs() < 1.5 =>
-                            {
-                                assert!(inner.contains_rect(rect.rect));
-                                assert!(
-                                    clipped.clip_rect.expand(0.1).contains_rect(rect.rect),
-                                    "{:?} cut by {:?}",
-                                    rect.rect,
-                                    clipped.clip_rect
-                                );
-                                buttons += 1;
-                            }
-                            // The round close button must not be cut either.
-                            egui::Shape::Rect(rect)
-                                if rect.corner_radius == egui::CornerRadius::same(12) =>
-                            {
-                                assert!(
-                                    clipped.clip_rect.expand(0.1).contains_rect(rect.rect),
-                                    "{rect:?}"
-                                );
-                                closes += 1;
-                            }
-                            _ => {}
+                        if let egui::Shape::Text(text) = &clipped.shape {
+                            let visible = text.visual_bounding_rect().intersect(clipped.clip_rect);
+                            assert!(
+                                text.galley.text().is_empty()
+                                    || !visible.is_positive()
+                                    || inner.contains_rect(visible),
+                                "{:?} outside at {visible:?}",
+                                text.galley.text()
+                            );
                         }
                     }
-                    // Seven choices, search field, Search, location and Save.
-                    assert!(buttons >= 11, "{buttons} pill shapes");
-                    assert_eq!(closes, 1);
+                    let pills = settings_pills(&shapes);
+                    assert_eq!(pills.len(), 13);
+                    let closes = round_circles(&shapes);
+                    assert_eq!(closes.len(), 1);
+                    for button in pills.iter().chain(&closes) {
+                        assert!(inner.contains_rect(*button), "{button:?}");
+                    }
                 }
             }
         }
-        for height in compact {
-            assert!((height - SETTINGS_COMPACT_HEIGHT).abs() <= 6.0, "{height}");
-        }
     }
 
-    #[test]
-    fn settings_moves_up_only_when_growing_past_the_work_area() {
-        assert_eq!(settings_top_to_fit(400.0, 500.0, 0.0, 1040.0), None);
-        assert_eq!(settings_top_to_fit(700.0, 500.0, 0.0, 1040.0), Some(540.0));
-        assert_eq!(settings_top_to_fit(300.0, 900.0, 0.0, 700.0), Some(0.0));
+    fn springfield() -> weather::CityResult {
+        weather::CityResult {
+            id: None,
+            name: "Springfield".into(),
+            region: Some("Massachusetts".into()),
+            country: Some("United States".into()),
+            latitude: 42.0,
+            longitude: -72.0,
+            timezone: None,
+        }
     }
 
     /// Painted rectangles of the pill buttons and the search field.
@@ -11837,7 +12806,6 @@ longitude = 10.0
 
     #[test]
     fn settings_rows_are_balanced_and_do_not_jump() {
-        let (tx, _rx) = mpsc::channel();
         for scale in [1.0_f32, 1.25, 1.5] {
             for language in ["vi", "en"] {
                 let layout = |results: usize, status: &str, busy| {
@@ -11846,44 +12814,21 @@ longitude = 10.0
                         open: true,
                         status: status.into(),
                         busy,
-                        results: vec![
-                            weather::CityResult {
-                                id: None,
-                                name: "Springfield".into(),
-                                region: None,
-                                country: Some("United States".into()),
-                                latitude: 42.0,
-                                longitude: -72.0,
-                                timezone: None,
-                            };
-                            results
-                        ],
+                        results: vec![springfield(); results],
                         ..SettingsEditor::default()
                     };
                     editor.draft.language = language.into();
-                    let mut height = SETTINGS_COMPACT_HEIGHT;
-                    let mut shapes = Vec::new();
-                    for _ in 0..4 {
-                        let input = egui::RawInput {
-                            screen_rect: Some(egui::Rect::from_min_size(
-                                egui::Pos2::ZERO,
-                                egui::vec2(SETTINGS_WIDTH, height),
-                            )),
-                            ..Default::default()
-                        };
-                        let output = ctx.run(input, |ctx| {
-                            height = settings_panel(ctx, &mut editor, &tx, 1.0);
-                        });
-                        shapes = output.shapes;
+                    for _ in 0..3 {
+                        settings_pass(&ctx, &mut editor, Vec::new());
                     }
-                    (height, settings_pills(&shapes))
+                    settings_pills(&settings_pass(&ctx, &mut editor, Vec::new()).shapes)
                 };
-                let (compact, pills) = layout(0, "", None);
-                // Vietnamese, English, °C, °F, Light, Dark, System, search
-                // field, Search, location, Save.
-                assert_eq!(pills.len(), 11, "{pills:?}");
+                let pills = layout(0, "", None);
+                // Vietnamese, English, °C, °F, Light, Dark, System, Circle,
+                // Classic, search field, Search, location, Save.
+                assert_eq!(pills.len(), 13, "{pills:?}");
                 let near = |a: f32, b: f32| (a - b).abs() <= 1.01;
-                let (left, right) = (SETTINGS_PADDING, SETTINGS_WIDTH - SETTINGS_PADDING);
+                let (left, right) = (14.0, FORM.x - 14.0);
                 assert!(pills[..4]
                     .iter()
                     .all(|pill| near(pill.top(), pills[0].top())));
@@ -11896,23 +12841,23 @@ longitude = 10.0
                 assert!(near(pills[4].width(), pills[5].width()));
                 assert!(near(pills[5].width(), pills[6].width()));
                 assert!(near(pills[4].left(), left) && near(pills[6].right(), right));
-                assert!(near(pills[7].left(), left) && near(pills[8].right(), right));
                 assert!(near(pills[7].top(), pills[8].top()));
-                assert!(near(pills[7].bottom(), pills[8].bottom()));
-                for pill in &pills[9..] {
-                    assert!(near(pill.center().x, SETTINGS_WIDTH / 2.0));
+                assert!(near(pills[7].width(), pills[8].width()));
+                assert!(near(pills[7].left(), left) && near(pills[8].right(), right));
+                assert!(near(pills[9].left(), left) && near(pills[10].right(), right));
+                assert!(near(pills[9].top(), pills[10].top()));
+                assert!(near(pills[9].bottom(), pills[10].bottom()));
+                for pill in &pills[11..] {
+                    assert!(near(pill.center().x, FORM.x / 2.0));
                 }
                 let gap = |above: egui::Rect, below: egui::Rect| below.top() - above.bottom();
                 // Between them the caption and the one line of an empty list.
                 let list = 18.0 + SETTINGS_CAPTION_GAP + GLASS_BUTTON_HEIGHT;
-                assert!(near(gap(pills[7], pills[9]), list + SETTINGS_ROW_GAP * 2.0));
-                // Start with Windows is between them.
-                assert!(near(
-                    gap(pills[9], pills[10]),
-                    SETTINGS_CHECK_HEIGHT + SETTINGS_ROW_GAP * 2.0
-                ));
-                // No spare room below Save: the same padding as at the sides.
-                assert!(near(compact - pills[10].bottom(), SETTINGS_PADDING));
+                assert!(near(gap(pills[9], pills[11]), list + 24.0));
+                // Start with Windows is between them, with room below it.
+                assert!(gap(pills[11], pills[12]) > SETTINGS_CHECK_HEIGHT + 24.0);
+                // Save is at the lower edge, whatever is above it.
+                assert!(near(FORM.y - pills[12].bottom(), 13.0));
 
                 // Messages and progress move no button at all.
                 for (status, busy) in [
@@ -11920,21 +12865,19 @@ longitude = 10.0
                     ("", Some(SettingsBusy::Locating)),
                     ("Đang tìm...", Some(SettingsBusy::Searching)),
                 ] {
-                    let (height, with_status) = layout(0, status, busy);
-                    assert!(height > compact);
-                    assert_eq!(with_status, pills, "{status}");
+                    assert_eq!(layout(0, status, busy), pills, "{status}");
                 }
                 // Results only push down what is below them.
-                let (height, with_results) = layout(8, "Tìm thấy 8 vị trí phù hợp.", None);
-                assert_eq!(with_results[..9], pills[..9]);
-                assert!(height <= SETTINGS_OPEN_SLOT_HEIGHT, "{height}");
+                let with_results = layout(4, "Tìm thấy 4 vị trí phù hợp.", None);
+                assert_eq!(with_results[..11], pills[..11]);
+                assert!(with_results[11].top() > pills[11].top() + 50.0);
+                assert_eq!(with_results[12], pills[12]);
             }
         }
     }
 
     #[test]
     fn settings_progress_leaves_time_for_the_main_window() {
-        let (tx, _rx) = mpsc::channel();
         let ctx = lato_context(1.25);
         let mut editor = SettingsEditor {
             open: true,
@@ -11943,9 +12886,7 @@ longitude = 10.0
         };
         let mut delay = Duration::ZERO;
         for _ in 0..5 {
-            let output = ctx.run(egui::RawInput::default(), |ctx| {
-                settings_panel(ctx, &mut editor, &tx, 1.0);
-            });
+            let output = settings_pass(&ctx, &mut editor, Vec::new());
             delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         }
         // Animated, but not back to back.
@@ -11956,13 +12897,15 @@ longitude = 10.0
     const MAIN: (f64, f64) = (840.0, 480.0);
 
     #[test]
-    fn settings_opens_beside_the_main_window_or_moves_both() {
-        let size = (404.0, 554.0);
-        // 2560x1440 at 125%: main centred, Settings 12 points to its right.
-        let (main, settings) =
-            main_and_settings_positions((0.0, 0.0, 2048.0, 1104.0), None, MAIN, size);
-        assert_eq!(main, (604.0, 312.0));
-        assert_eq!(settings, (1456.0, 312.0));
+    fn menu_opens_beside_the_main_window() {
+        let work = (0.0, 0.0, 2048.0, 1104.0);
+        let main = (604.0, 312.0, 840.0, 480.0);
+        let size = (208.0, 200.0);
+        // Right side, bottom edges aligned.
+        assert_eq!(menu_beside_main(work, main, size), Some((1456.0, 592.0)));
+        // No room on the right: left side.
+        let shifted = (1100.0, 312.0, 840.0, 480.0);
+        assert_eq!(menu_beside_main(work, shifted, size), Some((880.0, 592.0)));
         // Room only on the left, e.g. a monitor area cut on the right.
         assert_eq!(
             beside_main(
@@ -11973,60 +12916,14 @@ longitude = 10.0
             .collect::<Vec<_>>(),
             [224.0]
         );
-        // 1920x1080 at 125%: neither side has room, so both move together.
-        let work = (0.0, 0.0, 1536.0, 816.0);
-        let (main, settings) = main_and_settings_positions(work, None, MAIN, size);
-        assert_eq!(main, (140.0, 168.0));
-        assert_eq!(settings, (992.0, 168.0));
-        assert_eq!(main.0, work.2 - (settings.0 + size.0));
-        // Low screen: Settings starts higher, so it can still grow.
-        let (_, settings) =
-            main_and_settings_positions((0.0, 0.0, 2048.0, 600.0), None, MAIN, size);
-        assert_eq!(settings.1 + size.1, 592.0);
-        // Too narrow for both: each stays inside the work area.
-        let (main, settings) =
-            main_and_settings_positions((100.0, 0.0, 1100.0, 700.0), None, MAIN, size);
-        assert_eq!(main.0, 108.0);
-        assert_eq!(settings.0 + size.0, 1092.0);
-    }
-
-    #[test]
-    fn menu_opens_beside_the_main_window() {
-        let work = (0.0, 0.0, 2048.0, 1104.0);
-        let main = (604.0, 312.0, 840.0, 480.0);
-        let size = (208.0, 200.0);
-        // Right side, bottom edges aligned.
-        assert_eq!(
-            menu_beside_main(work, main, None, size),
-            Some((1456.0, 592.0))
-        );
-        // No room on the right: left side.
-        let shifted = (1100.0, 312.0, 840.0, 480.0);
-        assert_eq!(
-            menu_beside_main(work, shifted, None, size),
-            Some((880.0, 592.0))
-        );
-        // Settings occupies the right side: left side.
-        let settings = (1456.0, 312.0, 404.0, 480.0);
-        assert_eq!(
-            menu_beside_main(work, main, Some(settings), size),
-            Some((384.0, 592.0))
-        );
-        // ... but only when there is room.
-        let left_edge = (20.0, 312.0, 840.0, 480.0);
-        let settings = (872.0, 312.0, 404.0, 480.0);
-        assert_eq!(
-            menu_beside_main(work, left_edge, Some(settings), size),
-            Some((872.0, 592.0))
-        );
         // Never over the main window; the caller falls back to the tray.
         let narrow = (0.0, 0.0, 1200.0, 700.0);
         assert_eq!(
-            menu_beside_main(narrow, (180.0, 110.0, 840.0, 480.0), None, size),
+            menu_beside_main(narrow, (180.0, 110.0, 840.0, 480.0), size),
             None
         );
         // Kept above the taskbar.
-        let (_, y) = menu_beside_main(work, (604.0, 700.0, 840.0, 480.0), None, size).unwrap();
+        let (_, y) = menu_beside_main(work, (604.0, 700.0, 840.0, 480.0), size).unwrap();
         assert_eq!(y + size.1, 1096.0);
         for x in beside_main(work, main, size.0) {
             assert!(!cards_overlap((x, 592.0, size.0, size.1), main));
@@ -12039,12 +12936,84 @@ longitude = 10.0
         assert!(light_theme_from_dword(1));
     }
     #[test]
-    fn weather_menu_item_mirrors_flyout_state() {
-        assert_eq!(weather_menu_label(false, "en"), "Open weather");
-        assert_eq!(weather_menu_label(false, "vi"), "Mở thời tiết");
-        assert!(weather_menu_show(false));
-        assert_eq!(weather_menu_label(true, "en"), "Close weather");
-        assert!(!weather_menu_show(true));
+    fn tray_menu_has_its_items_in_order_and_fits_its_window() {
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            for (language, update, expected) in [
+                (
+                    "en",
+                    "Check for updates",
+                    [
+                        "Refresh now",
+                        "Settings...",
+                        "Check for updates",
+                        "About...",
+                        "Exit",
+                    ],
+                ),
+                (
+                    "vi",
+                    "Có bản mới 0.1.4...",
+                    [
+                        "Làm mới ngay",
+                        "Cài đặt...",
+                        "Có bản mới 0.1.4...",
+                        "Giới thiệu...",
+                        "Thoát",
+                    ],
+                ),
+            ] {
+                let ctx = lato_context(scale);
+                let mut bottom = 0.0;
+                let mut pass = |events: Vec<egui::Event>| {
+                    let mut clicked = None;
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(CONTEXT_MENU_WIDTH, CONTEXT_MENU_HEIGHT),
+                        )),
+                        events,
+                        ..Default::default()
+                    };
+                    let output = ctx.run(input, |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(context_menu_frame())
+                            .show(ctx, |ui| {
+                                context_menu_style(ui);
+                                clicked = context_menu_items(ui, language, update);
+                                bottom = ui.cursor().top() - ui.spacing().item_spacing.y;
+                            });
+                    });
+                    (output, clicked)
+                };
+                pass(Vec::new());
+                let (output, clicked) = pass(Vec::new());
+                assert_eq!(clicked, None);
+                let texts = panel_texts(&output);
+                let labels: Vec<&str> = texts.iter().map(|text| text.0.as_str()).collect();
+                assert_eq!(labels, expected);
+                assert!(texts
+                    .windows(2)
+                    .all(|pair| pair[0].1.bottom() < pair[1].1.top()));
+                for ((_, rect, _), item) in texts.iter().zip([
+                    MenuItem::Refresh,
+                    MenuItem::Settings,
+                    MenuItem::CheckUpdates,
+                    MenuItem::About,
+                    MenuItem::Exit,
+                ]) {
+                    let clicks = click_events(rect.center())
+                        .into_iter()
+                        .filter_map(|event| pass(vec![event]).1)
+                        .collect::<Vec<_>>();
+                    assert_eq!(clicks, [item]);
+                }
+                // The same margin below the last item as above the first.
+                assert!(
+                    (bottom - (CONTEXT_MENU_HEIGHT - 16.0)).abs() <= 1.0,
+                    "{bottom} at {scale}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -12063,7 +13032,7 @@ longitude = 10.0
     }
 
     /// Input of a primary click at `point`: move, press, release.
-    fn click_events(point: egui::Pos2) -> [egui::Event; 3] {
+    pub(crate) fn click_events(point: egui::Pos2) -> [egui::Event; 3] {
         let button = |pressed| egui::Event::PointerButton {
             pos: point,
             button: egui::PointerButton::Primary,
@@ -12110,6 +13079,9 @@ longitude = 10.0
                     footer: String::new(),
                     failed: false,
                     cities_open: false,
+                    maximized: false,
+                    radius: board_radius(false),
+                    motion: false,
                     update: None,
                     now: chrono::Utc::now(),
                 };
@@ -12118,7 +13090,7 @@ longitude = 10.0
                 let ctx = lato_context(scale);
                 run_panel(&ctx, size, &panel, Vec::new());
                 let output = run_panel(&ctx, size, &panel, Vec::new());
-                // Refresh, Settings, minimize, close.
+                // Refresh, Settings, minimize, close. Maximize is temporarily removed.
                 let circles = round_circles(&output.shapes);
                 assert_eq!(circles.len(), 4, "{circles:?}");
                 let near = |a: f32, b: f32| (a - b).abs() <= 1.01;
@@ -12146,10 +13118,12 @@ longitude = 10.0
                                 ctx,
                                 |ui| {
                                     apply_liquid_glass_visuals(ui);
-                                    let actions = weather_panel(ui, &panel, 1.0);
+                                    let actions =
+                                        weather_panel(ui, &panel, 1.0, &Default::default());
                                     seen.close |= actions.close;
                                     seen.drag |= actions.drag;
                                     seen.minimize |= actions.minimize;
+                                    seen.maximize |= actions.maximize;
                                     seen.refresh |= actions.refresh;
                                     seen.open_settings |= actions.open_settings;
                                     seen.toggle_cities |= actions.toggle_cities;
@@ -12217,6 +13191,9 @@ longitude = 10.0
                 footer: "Cập nhật".into(),
                 failed: false,
                 cities_open: false,
+                maximized: false,
+                radius: board_radius(false),
+                motion: false,
                 update: None,
                 now: chrono::Utc::now(),
             };
@@ -12234,7 +13211,9 @@ longitude = 10.0
                     let _ = ctx.run(input, |ctx| {
                         egui::CentralPanel::default()
                             .frame(egui::Frame::NONE)
-                            .show(ctx, |ui| drag |= weather_panel(ui, &panel, 1.0).drag);
+                            .show(ctx, |ui| {
+                                drag |= weather_panel(ui, &panel, 1.0, &Default::default()).drag
+                            });
                     });
                 }
                 drag
@@ -12288,6 +13267,9 @@ longitude = 10.0
             footer: String::new(),
             failed: false,
             cities_open: false,
+            maximized: false,
+            radius: board_radius(false),
+            motion: false,
             update: None,
             now: snapshot.updated_at,
         };
@@ -12317,7 +13299,7 @@ longitude = 10.0
     }
 
     #[test]
-    fn dragged_window_stays_in_the_work_area_with_settings_beside_it() {
+    fn dragged_window_stays_in_the_work_area() {
         // 2560x1440 at 125%, in physical pixels as while dragging.
         let area = (0.0, 0.0, 2560.0, 1380.0);
         let size = (1050.0, 600.0);
@@ -12331,223 +13313,6 @@ longitude = 10.0
             clamp_to_area((0.0, 0.0, 800.0, 500.0), (90.0, 90.0), size),
             (0.0, 0.0)
         );
-
-        let work = (0.0, 0.0, 2048.0, 1104.0);
-        let settings = (404.0, 554.0);
-        // Beside the dragged window: right side, or left without room there.
-        assert_eq!(
-            main_and_settings_positions(work, Some((20.0, 30.0)), MAIN, settings),
-            ((20.0, 30.0), (872.0, 30.0))
-        );
-        assert_eq!(
-            main_and_settings_positions(work, Some((1208.0, 30.0)), MAIN, settings),
-            ((1208.0, 30.0), (792.0, 30.0))
-        );
-        // At the bottom Settings starts higher, so that it can grow.
-        let (main, card) = main_and_settings_positions(work, Some((20.0, 624.0)), MAIN, settings);
-        assert_eq!((main, card), ((20.0, 624.0), (872.0, 542.0)));
-        // No room on either side: the window moves only as far as needed.
-        let work = (0.0, 0.0, 1536.0, 816.0);
-        for (dragged, expected) in [(300.0, (272.0, 1124.0)), (400.0, (424.0, 8.0))] {
-            let (main, card) =
-                main_and_settings_positions(work, Some((dragged, 100.0)), MAIN, settings);
-            assert_eq!((main.0, card.0), expected);
-            assert!(!cards_overlap(
-                (main.0, main.1, MAIN.0, MAIN.1),
-                (card.0, card.1, settings.0, settings.1)
-            ));
-        }
-    }
-
-    #[test]
-    fn settings_close_button_fades_out_and_only_closes_settings() {
-        let (tx, rx) = mpsc::channel();
-        let ctx = lato_context(1.25);
-        let mut editor = SettingsEditor {
-            open: true,
-            ..SettingsEditor::default()
-        };
-        let pass = |editor: &mut SettingsEditor, events: Vec<egui::Event>| {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(SETTINGS_WIDTH, SETTINGS_COMPACT_HEIGHT),
-                )),
-                events,
-                ..Default::default()
-            };
-            ctx.run(input, |ctx| {
-                settings_panel(ctx, editor, &tx, 1.0);
-            })
-            .shapes
-        };
-        pass(&mut editor, Vec::new());
-        let shapes = pass(&mut editor, Vec::new());
-        let circles = round_circles(&shapes);
-        assert_eq!(circles.len(), 1);
-        let click = |editor: &mut SettingsEditor, point| {
-            click_events(point)
-                .map(|event| pass(editor, vec![event]))
-                .into_iter()
-                .last()
-                .unwrap()
-        };
-        let clicked = click(&mut editor, circles[0].center());
-        // Still open, and the frame of the click has all of its content.
-        assert!(editor.open && editor.closing.is_some());
-        assert_eq!(settings_pills(&clicked).len(), 11);
-        assert_eq!(settings_pills(&clicked), settings_pills(&shapes));
-
-        // More clicks, also on Save, neither restart the fade nor act.
-        let since = editor.closing;
-        // Save is the last one, see `settings_rows_are_balanced_and_do_not_jump`.
-        let save = settings_pills(&shapes)[10].center();
-        for point in [circles[0].center(), save, circles[0].center()] {
-            click(&mut editor, point);
-        }
-        assert_eq!(editor.closing, since);
-        assert_eq!(editor.busy, None);
-        assert!(rx.try_recv().is_err());
-
-        editor.finish_close();
-        assert!(!editor.open && editor.closing.is_none());
-        assert_eq!(editor.fade, Fade::HIDDEN);
-    }
-
-    #[test]
-    fn settings_fade_is_short_reversible_and_never_stuck() {
-        const FRAME: f64 = 1.0 / 60.0;
-        let mut editor = SettingsEditor::default();
-        editor.begin_open();
-        let mut now = 100.0;
-        // The first frame is transparent however long the window was hidden.
-        assert_eq!(editor.fade.step(true, now), 0.0);
-        let mut frames = 0;
-        while editor.fade.level < 1.0 {
-            now += FRAME;
-            editor.fade.step(true, now);
-            frames += 1;
-        }
-        let shown_ms = frames as f64 * FRAME * 1000.0;
-        assert!((100.0..=140.0).contains(&shown_ms), "{shown_ms}");
-
-        // Out again, in even steps; a hitch of a second is not a jump.
-        editor.begin_close();
-        editor.fade.step(true, now);
-        let before = editor.fade.level;
-        now += 1.0;
-        assert!(before - editor.fade.step(false, now) < 0.3);
-        now += FRAME;
-        let middle = editor.fade.step(false, now);
-        assert!(middle > 0.0 && middle < before);
-
-        // Reopening meanwhile continues from the same level.
-        editor.begin_open();
-        assert!(editor.open && editor.closing.is_none());
-        assert_eq!(editor.fade.level, middle);
-        now += FRAME;
-        assert!(editor.fade.step(true, now) > middle);
-
-        editor.begin_close();
-        for _ in 0..8 {
-            now += FRAME;
-            editor.fade.step(false, now);
-        }
-        assert_eq!(editor.fade.level, 0.0);
-        editor.finish_close();
-        editor.begin_open();
-        assert_eq!(editor.fade, Fade::HIDDEN);
-    }
-
-    #[test]
-    fn settings_opacity_reaches_every_shape_and_the_blur() {
-        fn visible(shape: &egui::Shape) -> bool {
-            let mut mesh = egui::epaint::Mesh::default();
-            let mut tessellator = egui::epaint::Tessellator::new(
-                1.0,
-                egui::epaint::TessellationOptions::default(),
-                [1, 1],
-                Vec::new(),
-            );
-            tessellator.tessellate_shape(shape.clone(), &mut mesh);
-            mesh.vertices
-                .iter()
-                .any(|vertex| vertex.color != egui::Color32::TRANSPARENT)
-        }
-        let (tx, _rx) = mpsc::channel();
-        let ctx = lato_context(1.25);
-        for (level, expected) in [(1.0, true), (0.0, false)] {
-            let mut editor = SettingsEditor {
-                open: true,
-                busy: Some(SettingsBusy::Searching),
-                search_query: "Hà Nội".into(),
-                fade: Fade {
-                    level,
-                    last_step: None,
-                },
-                ..SettingsEditor::default()
-            };
-            let mut shapes = Vec::new();
-            for _ in 0..3 {
-                shapes = ctx
-                    .run(egui::RawInput::default(), |ctx| {
-                        settings_panel(ctx, &mut editor, &tx, 1.0);
-                    })
-                    .shapes;
-            }
-            assert_eq!(
-                shapes.iter().any(|clipped| visible(&clipped.shape)),
-                expected
-            );
-        }
-        publish_settings_opacity(0.25);
-        assert_eq!(backdrop_opacity(GlassSurface::Settings), 0.25);
-        assert_eq!(backdrop_opacity(GlassSurface::Flyout), 1.0);
-    }
-
-    /// Tessellated bounds, i.e. what really reaches the screen, of every
-    /// weather icon. Sharp closed outlines can grow long spikes there.
-    #[test]
-    fn weather_icons_paint_only_inside_their_box() {
-        let ctx = egui::Context::default();
-        let mut outside = Vec::new();
-        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
-            ctx.set_pixels_per_point(scale);
-            let _ = ctx.run(egui::RawInput::default(), |_| {});
-            for size in [30.0_f32, 42.0, 64.0, 72.0] {
-                // One code per icon kind; many positions, because the spikes
-                // came from rounding and hit only some of them (the hourly
-                // icons move through all of these while scrolling).
-                for (code, step) in [0, 2, 3, 45, 61, 71, 95]
-                    .into_iter()
-                    .flat_map(|code| (0..40).map(move |step| (code, step)))
-                {
-                    for is_day in [Some(true), Some(false)] {
-                        let rect = egui::Rect::from_center_size(
-                            egui::pos2(30.0 + step as f32 * 10.3, 300.0 + step as f32 * 0.7),
-                            egui::vec2(size, size),
-                        );
-                        let output = ctx.run(egui::RawInput::default(), |ctx| {
-                            let painter = ctx.layer_painter(egui::LayerId::background());
-                            let kind = weather_icon_kind(Some(code), "");
-                            draw_weather_icon_at(&painter, rect, kind, is_day);
-                        });
-                        let allowed = rect.expand(size * 0.15 + 1.0);
-                        for primitive in ctx.tessellate(output.shapes, scale) {
-                            if let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive {
-                                let bounds = mesh.calc_bounds();
-                                if !allowed.contains_rect(bounds) {
-                                    outside.push(format!(
-                                        "scale {scale} size {size} code {code} day {is_day:?}: {bounds:?}"
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        assert!(outside.is_empty(), "outside {:#?}", outside);
     }
 
     #[test]
@@ -12662,7 +13427,7 @@ longitude = 10.0
             let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
             for (surface, topmost) in [
                 (GlassSurface::Flyout, false),
-                (GlassSurface::Settings, false),
+                (GlassSurface::About, false),
                 (GlassSurface::ContextMenu, true),
             ] {
                 let name = surface.label();
@@ -12675,8 +13440,6 @@ longitude = 10.0
                 pump(250);
                 let sharp = contrast(&row());
                 SetWindowPos(target, band, 0, 0, 0, 0, flags);
-                // Settings fades in from 0; the other surfaces ignore this.
-                publish_settings_opacity(1.0);
                 show_glass_backdrop(surface, target, 1.0, [0.0, 0.0], 22.0);
                 pump(900);
                 let pixels = row();

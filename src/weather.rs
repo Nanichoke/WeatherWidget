@@ -138,6 +138,14 @@ pub struct WeatherSnapshot {
     pub uv_index: Option<f64>,
     #[serde(default)]
     pub is_day: Option<bool>,
+    /// Where the wind comes from, in degrees clockwise from north. Added for
+    /// the circle board; older cache files omit it.
+    #[serde(default)]
+    pub wind_direction: Option<f64>,
+    /// Seconds to add to UTC for the clock of the city. Added for the sun of
+    /// the circle board; older cache files omit it, see `city_time`.
+    #[serde(default)]
+    pub utc_offset_seconds: Option<i32>,
     pub hourly: Vec<HourlyForecast>,
     pub daily: Vec<DailyForecast>,
 }
@@ -218,6 +226,8 @@ impl From<GeocodingResult> for CityResult {
 #[derive(Debug, Deserialize)]
 struct WeatherResponse {
     timezone: String,
+    #[serde(default)]
+    utc_offset_seconds: Option<i32>,
     current: CurrentWeather,
     hourly: HourlyWeather,
     daily: DailyWeather,
@@ -232,6 +242,8 @@ struct CurrentWeather {
     apparent_temperature: Option<f64>,
     is_day: Option<u8>,
     wind_speed_10m: Option<f64>,
+    #[serde(default)]
+    wind_direction_10m: Option<f64>,
     weather_code: u8,
 }
 
@@ -267,6 +279,28 @@ struct DailyWeather {
 
 fn at<T: Copy>(values: Option<&Vec<Option<T>>>, index: usize) -> Option<T> {
     values.and_then(|values| values.get(index).copied().flatten())
+}
+
+impl WeatherSnapshot {
+    /// What the clocks of the shown city say, never those of this PC.
+    pub fn city_time(&self, now: DateTime<Utc>) -> NaiveDateTime {
+        now.naive_utc() + chrono::Duration::seconds(self.utc_offset())
+    }
+
+    fn utc_offset(&self) -> i64 {
+        const HOUR: i64 = 3600;
+        if let Some(offset) = self.utc_offset_seconds {
+            return offset.into();
+        }
+        // Until the first refresh of an older cache: the forecast began with the
+        // hour of the update, which fits exactly one offset of whole hours.
+        if let Some(first) = self.hourly.first() {
+            let early = (first.time - self.updated_at.naive_utc()).num_seconds();
+            return -(-early).div_euclid(HOUR) * HOUR;
+        }
+        let longitude = self.requested_longitude.unwrap_or(0.0);
+        (longitude / 15.0).round() as i64 * HOUR
+    }
 }
 
 fn hourly_from(response: &WeatherResponse) -> Vec<HourlyForecast> {
@@ -677,7 +711,7 @@ fn fetch_forecast(
         .append_pair("wind_speed_unit", "kmh")
         .append_pair(
             "current",
-            "temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,wind_speed_10m",
+            "temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,wind_speed_10m,wind_direction_10m",
         )
         .append_pair(
             "hourly",
@@ -732,6 +766,8 @@ fn fetch_forecast(
         // the current hour, so its UV index is the current value.
         uv_index: hourly.first().and_then(|hour| hour.uv_index),
         is_day: weather.current.is_day.map(|value| value != 0),
+        wind_direction: weather.current.wind_direction_10m,
+        utc_offset_seconds: weather.utc_offset_seconds,
         hourly,
         daily,
     })
@@ -962,6 +998,7 @@ mod tests {
         let response: WeatherResponse = serde_json::from_str(
             r#"{
                 "timezone": "Asia/Bangkok",
+                "utc_offset_seconds": 25200,
                 "current": {
                     "time": "2026-12-22T21:45",
                     "temperature_2m": 27.4,
@@ -997,6 +1034,7 @@ mod tests {
             }"#,
         )
         .expect("sample response should parse");
+        assert_eq!(response.utc_offset_seconds, Some(25_200));
 
         let hourly = hourly_from(&response);
         assert_eq!(hourly.len(), 1);
@@ -1059,10 +1097,12 @@ mod tests {
             .unwrap();
             assert_eq!(weather.daily.len(), FORECAST_DAYS);
             assert_eq!(weather.daily[0].date, weather.hourly[0].time.date());
+            assert_eq!(weather.utc_offset_seconds, Some(7 * 3600));
             for pair in weather.daily.windows(2) {
                 assert_eq!(pair[1].date - pair[0].date, chrono::Duration::days(1));
             }
             assert!(weather.daily.iter().all(|day| day.weather_code.is_some()));
+            assert!((0.0..=360.0).contains(&weather.wind_direction.unwrap()));
         }
     }
 
